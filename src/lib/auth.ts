@@ -123,7 +123,7 @@ export async function manageStaffAccount(
   const token = await getAdminAccessToken()
   if (!token) throw new Error('請先以管理員身分登入')
   const { status, data } = await callEdgeFunction('staff-auth', {
-    action: 'manage_account', manage_action: action,
+    action: 'manage_account', operation: action,
     employee_id: opts.employeeId, username: opts.username, password: opts.password,
   }, token)
   if (status === 403) throw new EdgeFunctionOriginError('Edge Function 目前只允許舊版網域呼叫，請先在 Supabase 更新允許來源')

@@ -120,6 +120,12 @@ export default function App() {
   async function resetStaffPassword(emp: Employee, pw: string) {
     await manageStaffAccount('reset_password', { employeeId: emp.id, password: pw })
   }
+  // 為「已有員工資料、但 staff_credentials 還沒有登入帳號」的師傅建立帳號
+  // （例如舊資料匯入的員工）：operation=create，username=員工姓名。
+  // 已有帳號者請用重設密碼，不要用建立（後端 create 遇到已存在帳號會回 username_exists）。
+  async function createStaffAccount(emp: Employee, pw: string) {
+    await manageStaffAccount('create', { employeeId: emp.id, username: emp.name, password: pw })
+  }
 
   const today = todayTW()
   const curPeriod = periodForDate(today)
@@ -226,7 +232,7 @@ export default function App() {
   }
 
   // ---------- 老闆管理畫面 ----------
-  return <AdminView db={db} update={update} tab={tab} setTab={setTab} logout={logout} unpaidFor={unpaidFor} totalUnpaid={totalUnpaid} projectSummaries={projectSummaries} salarySummaries={salarySummaries} syncError={syncError} createEmployeeWithAccount={createEmployeeWithAccount} resetStaffPassword={resetStaffPassword} />
+  return <AdminView db={db} update={update} tab={tab} setTab={setTab} logout={logout} unpaidFor={unpaidFor} totalUnpaid={totalUnpaid} projectSummaries={projectSummaries} salarySummaries={salarySummaries} syncError={syncError} createEmployeeWithAccount={createEmployeeWithAccount} resetStaffPassword={resetStaffPassword} createStaffAccount={createStaffAccount} />
 }
 
 // ================= 師傅畫面 =================
@@ -302,7 +308,7 @@ function EmployeeView({ db, emp, update, logout }: { db: DB; emp: Employee; upda
 }
 
 // ================= 老闆管理畫面 =================
-function AdminView({ db, update, tab, setTab, logout, unpaidFor, totalUnpaid, projectSummaries, salarySummaries, syncError, createEmployeeWithAccount, resetStaffPassword }: { db: DB; update: (d: DB) => void; tab: string; setTab: (t: string) => void; logout: () => void; unpaidFor: (id: string) => number; totalUnpaid: number; projectSummaries: ProjectSummaryRow[]; salarySummaries: EmployeeSalarySummaryRow[]; syncError: string; createEmployeeWithAccount: (e: Employee) => Promise<void>; resetStaffPassword: (emp: Employee, pw: string) => Promise<void> }) {
+function AdminView({ db, update, tab, setTab, logout, unpaidFor, totalUnpaid, projectSummaries, salarySummaries, syncError, createEmployeeWithAccount, resetStaffPassword, createStaffAccount }: { db: DB; update: (d: DB) => void; tab: string; setTab: (t: string) => void; logout: () => void; unpaidFor: (id: string) => number; totalUnpaid: number; projectSummaries: ProjectSummaryRow[]; salarySummaries: EmployeeSalarySummaryRow[]; syncError: string; createEmployeeWithAccount: (e: Employee) => Promise<void>; resetStaffPassword: (emp: Employee, pw: string) => Promise<void>; createStaffAccount: (emp: Employee, pw: string) => Promise<void> }) {
   const today = todayTW()
   const month = today.slice(0, 7)
   const todayAtt = db.attendances.filter(a => a.date === today)
@@ -320,7 +326,7 @@ function AdminView({ db, update, tab, setTab, logout, unpaidFor, totalUnpaid, pr
       <main className="bg-gray-100 text-black rounded-t-3xl p-4 min-h-screen">
         {tab === '首頁' && <Home db={db} todayAtt={todayAtt} pending={pending} activeProjects={activeProjects} monthReceipts={monthReceipts} monthExpenses={monthExpenses} outstanding={outstanding} totalUnpaid={totalUnpaid} setTab={setTab} projectSummaries={projectSummaries} />}
         {tab === '工程' && <Projects db={db} update={update} />}
-        {tab === '員工' && <Employees db={db} update={update} supabaseMode={isSupabaseConfigured} createEmployeeWithAccount={createEmployeeWithAccount} resetStaffPassword={resetStaffPassword} />}
+        {tab === '員工' && <Employees db={db} update={update} supabaseMode={isSupabaseConfigured} createEmployeeWithAccount={createEmployeeWithAccount} resetStaffPassword={resetStaffPassword} createStaffAccount={createStaffAccount} />}
         {tab === '出勤派工' && <AttendanceAdmin db={db} update={update} />}
         {tab === '薪資' && <SalaryAdmin db={db} update={update} unpaidFor={unpaidFor} salarySummaries={salarySummaries} />}
         {tab === '報價' && <Quotes db={db} update={update} />}
@@ -415,7 +421,7 @@ function Projects({ db, update }: { db: DB; update: (d: DB) => void }) {
   )
 }
 
-function Employees({ db, update, supabaseMode, createEmployeeWithAccount, resetStaffPassword }: { db: DB; update: (d: DB) => void; supabaseMode: boolean; createEmployeeWithAccount: (e: Employee) => Promise<void>; resetStaffPassword: (emp: Employee, pw: string) => Promise<void> }) {
+function Employees({ db, update, supabaseMode, createEmployeeWithAccount, resetStaffPassword, createStaffAccount }: { db: DB; update: (d: DB) => void; supabaseMode: boolean; createEmployeeWithAccount: (e: Employee) => Promise<void>; resetStaffPassword: (emp: Employee, pw: string) => Promise<void>; createStaffAccount: (emp: Employee, pw: string) => Promise<void> }) {
   const [name, setName] = useState(''); const [phone, setPhone] = useState(''); const [wage, setWage] = useState(3100); const [salaryType, setSalaryType] = useState<'日薪' | '月薪'>('日薪')
   async function add() {
     if (!name) { alert('請輸入姓名'); return }
@@ -441,6 +447,14 @@ function Employees({ db, update, supabaseMode, createEmployeeWithAccount, resetS
     try { await resetStaffPassword(emp, pw); alert('密碼已重設（伺服器端雜湊儲存，不留明文；舊 session 已撤銷）') }
     catch (err: any) { alert(`重設失敗：${err?.message || err}`) }
   }
+  // 沒有登入帳號的舊員工用「建立登入帳號」（operation=create，帳號即姓名）。
+  // 已有帳號者請用上方的「重設密碼」，不要用建立（已存在會失敗）。
+  async function createAccount(emp: Employee) {
+    if (!supabaseMode) { alert('本機模式不支援建立員工登入帳號，請先設定 Supabase'); return }
+    const pw = prompt(`為 ${emp.name} 建立登入帳號，輸入六位數密碼`, '123456'); if (!pw || !/^\d{6}$/.test(pw)) { alert('請輸入六位數數字密碼'); return }
+    try { await createStaffAccount(emp, pw); alert(`${emp.name} 登入帳號已建立（帳號即姓名，密碼六位數，伺服器端雜湊儲存），師傅可用手機登入`) }
+    catch (err: any) { alert(`建立失敗：${err?.message || err}`) }
+  }
   return (
     <div>
       <h2 className="font-black text-2xl">員工管理</h2>
@@ -452,6 +466,7 @@ function Employees({ db, update, supabaseMode, createEmployeeWithAccount, resetS
         <input className="flex-1 border rounded-lg p-3" type="number" value={wage} onChange={e => setWage(Number(e.target.value))} placeholder="日薪" /></div>
         <button className="w-full bg-yellow-400 font-bold rounded-lg py-3" onClick={add}>新增員工（預設密碼 123456）</button>
       </div>
+      <p className="text-sm text-gray-600 mt-3">師傅登入帳號由老闆在這裡建立，師傅用自己手機登入即可。已有帳號者用「重設密碼」；若師傅登入顯示帳號或密碼錯誤、且之前從未建立過登入帳號，請用該員工的「建立登入帳號」。</p>
       {db.employees.map(e => (
         <div key={e.id} className="bg-white rounded-xl p-4 mt-3">
           <b>{e.code} {e.name}</b> · {e.position} · {e.salaryType} {e.salaryType === '日薪' ? ntd(e.dailyWage) : ntd(e.monthlyWage)} · 加班 {ntd(e.overtimeRate)}/小時
@@ -460,6 +475,7 @@ function Employees({ db, update, supabaseMode, createEmployeeWithAccount, resetS
             <input className="border rounded-lg p-2 w-28" type="number" defaultValue={e.dailyWage} onBlur={ev => update({ ...db, employees: db.employees.map(x => x.id === e.id ? { ...x, dailyWage: Number(ev.target.value) } : x) })} />
             <span className="text-sm self-center">日薪（改此值不影響舊紀錄金額顯示邏輯，請見備註）</span>
             <button className="border rounded-lg px-3 py-2" onClick={() => resetPw(e)}>重設密碼</button>
+            <button className="border border-yellow-500 text-yellow-700 rounded-lg px-3 py-2" onClick={() => createAccount(e)}>建立登入帳號</button>
             <select className="border rounded-lg p-2" value={e.status} onChange={ev => update({ ...db, employees: db.employees.map(x => x.id === e.id ? { ...x, status: ev.target.value as Employee['status'] } : x) })}><option>在職</option><option>離職</option><option>停用</option></select>
           </div>
         </div>
