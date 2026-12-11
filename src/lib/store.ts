@@ -1,44 +1,13 @@
 import type { DB, Employee, Settings } from './types'
 
 const KEY = 'long-cheng-db-v1'
-const LOCK_KEY = 'long-cheng-locks-v1'
 
-export async function hashPassword(pw: string): Promise<string> {
-  // 不以明文儲存密碼。瀏覽器用 SHA-256；Supabase 上線後改由 Supabase Auth / pgcrypto 驗證。
-  try {
-    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('lc:' + pw))
-    return 'sha256:' + [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('')
-  } catch {
-    let h = 0; for (const c of pw) h = (h * 31 + c.charCodeAt(0)) >>> 0
-    return 'fallback:' + h.toString(16)
-  }
-}
-
-// 連續錯誤 5 次鎖定 15 分鐘
-export function checkLock(loginName: string): { locked: boolean; until?: number } {
-  try {
-    const locks = JSON.parse(localStorage.getItem(LOCK_KEY) || '{}') as Record<string, { fails: number; until: number }>
-    const l = locks[loginName]; if (!l) return { locked: false }
-    if (l.until && Date.now() < l.until) return { locked: true, until: l.until }
-    if (l.fails >= 5 && !l.until) return { locked: false }
-    return { locked: false }
-  } catch { return { locked: false } }
-}
-export function recordFail(loginName: string) {
-  try {
-    const locks = JSON.parse(localStorage.getItem(LOCK_KEY) || '{}') as Record<string, { fails: number; until: number }>
-    const cur = locks[loginName] || { fails: 0, until: 0 }
-    cur.fails += 1
-    if (cur.fails >= 5) { cur.until = Date.now() + 15 * 60 * 1000; cur.fails = 0 }
-    locks[loginName] = cur; localStorage.setItem(LOCK_KEY, JSON.stringify(locks))
-  } catch { /* ignore */ }
-}
-export function clearLock(loginName: string) {
-  try {
-    const locks = JSON.parse(localStorage.getItem(LOCK_KEY) || '{}') as Record<string, { fails: number; until: number }>
-    delete locks[loginName]; localStorage.setItem(LOCK_KEY, JSON.stringify(locks))
-  } catch { /* ignore */ }
-}
+// 第 3 階段：localStorage 只留「未設定 Supabase 時的本機模式」快取。
+// 登入驗證與鎖定已全部移出本機：
+// - 管理員登入走 Supabase Auth Email＋密碼（見 src/lib/auth.ts）
+// - 師傅登入走 staff-auth Edge Function，鎖定（錯 5 次鎖 15 分鐘）在伺服器端
+//   staff_credentials.failed_attempts / locked_until
+// 舊的 hashPassword / checkLock / recordFail / clearLock 已刪除，不再使用。
 
 export const defaultSettings: Settings = {
   companyName: '隆誠工程行', taxId: '', address: '', phone: '',
@@ -65,5 +34,13 @@ export function demoEmployees(): Employee[] {
   return []
 }
 
-export const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
+// Supabase 主鍵是 uuid：新紀錄一律用 crypto.randomUUID()，
+// 舊的短字串 uid 寫不進 uuid 欄位。localStorage 舊資料的短 id
+// 在第一次同步時由 src/lib/remote.ts 換成新 uuid（見 applyIdRemap）。
+export const uid = (): string => {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  } catch { /* fall through */ }
+  return Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
+}
 export function nextCode(prefix: string, n: number): string { return `${prefix}-${String(n).padStart(3, '0')}` }

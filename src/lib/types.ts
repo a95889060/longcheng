@@ -8,9 +8,12 @@ export interface Employee {
   position: '師傅' | '半技工' | '學徒' | '其他'
   salaryType: '日薪' | '月薪'; dailyWage: number; monthlyWage: number
   overtimeRate: number; // 每小時加班費
-  hireDate: string; status: EmployeeStatus; loginName: string
-  passwordHash: string; note: string
+  hireDate: string; status: EmployeeStatus; note: string
 }
+// 注意：員工登入帳號與密碼雜湊不在 employees 表，
+// 而在既有 staff_credentials 表（username / password_hash / enabled，
+// 以 employee_id 關聯），由 staff-auth Edge Function 管理。
+// 舊版 schema.sql 把 login_name / password_hash 併進 employees 是錯的，見 002_stage3_mapping.md。
 
 export interface Project {
   id: string; code: string; name: string; client: string; contact: string; phone: string
@@ -34,7 +37,9 @@ export interface Dispatch {
 export interface SalaryPayment {
   id: string; employeeId: string; employeeName: string; date: string
   amount: number; method: '現金' | '銀行轉帳'; note: string
-  signatureDataUrl: string; signedAt: string
+  // 對照既有 salary_payments.signature_data（text，直接存簽名 data URL 文字），
+  // 不是 signature_url 檔案網址。只在老闆端顯示。
+  signatureData: string; signedAt: string
 }
 
 export interface QuoteItem { name: string; spec: string; qty: number; unit: string; price: number }
@@ -75,4 +80,23 @@ export interface DB {
   dispatches: Dispatch[]; payments: SalaryPayment[]; quotes: Quote[]
   measurements: Measurement[]; expenses: Expense[]; receipts: Receipt[]
   settings: Settings
+}
+// 注意：DB 內部欄位名（attendances / receipts / quotes）是本 App 沿用的舊稱，
+// 對照的 Supabase 表名一律是既有舊名：attendance、payments、quotations。
+// 對照見 src/lib/mapping.ts 與 supabase/migrations/002_stage3_mapping.md。
+
+// ── 既有檢視（唯讀，不在前端重算總數） ──
+// project_summary：contract_amount、quotation_total、labor_cost、expense_cost、
+//   received_total、estimated_profit（＝合約金額－出勤工資－支出）
+export interface ProjectSummaryRow {
+  project_id: string; owner_id: string; project_name: string
+  contract_amount: number; quotation_total: number; labor_cost: number
+  expense_cost: number; received_total: number; estimated_profit: number
+}
+// employee_salary_summary：total_work_days、total_overtime_hours、total_salary、
+//   total_paid、total_advance、unpaid_salary
+export interface EmployeeSalarySummaryRow {
+  employee_id: string; owner_id: string; employee_name: string; active: boolean
+  total_work_days: number; total_overtime_hours: number; total_salary: number
+  total_paid: number; total_advance: number; unpaid_salary: number
 }

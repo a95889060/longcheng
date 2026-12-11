@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { Attendance, DB, Employee, Expense, Measurement, Project, Quote, QuoteItem, Receipt, SalaryPayment } from './lib/types'
-import { loadDB, saveDB, hashPassword, checkLock, recordFail, clearLock, uid, nextCode } from './lib/store'
+import type { Attendance, DB, Employee, EmployeeSalarySummaryRow, Expense, Measurement, Project, ProjectSummaryRow, Quote, QuoteItem, Receipt, SalaryPayment } from './lib/types'
+import { loadDB, saveDB, uid, nextCode } from './lib/store'
 import { periodForDate, listPeriods, todayTW, fmtTW } from './lib/payPeriod'
 import { calcSalary, typeLabel, workDays, ntd, m2ToPing, pingToCai } from './lib/salary'
-import { supabaseStatus, isSupabaseConfigured } from './lib/supabase'
+import { supabase, supabaseStatus, isSupabaseConfigured } from './lib/supabase'
+import { adminLogin, adminLogout, staffLogin, staffLogout, fetchStaffLoginEnabled, restoreStaffSession, manageStaffAccount, StaffLoginNotEnabledError } from './lib/auth'
+import { loadRemoteDB, syncDbChanges, applyIdRemap, fetchProjectSummaries, fetchEmployeeSalarySummaries, type SyncResult } from './lib/remote'
 
-const ADMIN_KEY = 'long-cheng-admin-v1'
 const SESSION_KEY = 'long-cheng-session-v1'
-type Session = { role: 'admin' | 'employee'; name: string; employeeId?: string } | null
+type Session = { role: 'admin' | 'employee'; name: string; employeeId?: string; userId?: string; token?: string } | null
 
 function readFileAsDataUrl(f: File): Promise<string> {
   return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.onerror = rej; r.readAsDataURL(f) })
@@ -42,48 +43,123 @@ export default function App() {
   const [loginName, setLoginName] = useState('')
   const [loginPw, setLoginPw] = useState('')
   const [remember, setRemember] = useState(true)
+  const [loading, setLoading] = useState(false)
+  const [syncError, setSyncError] = useState('')
+  const [staffLoginEnabled, setStaffLoginEnabled] = useState<boolean | null>(null)
+  const [projectSummaries, setProjectSummaries] = useState<ProjectSummaryRow[]>([])
+  const [salarySummaries, setSalarySummaries] = useState<EmployeeSalarySummaryRow[]>([])
+  const prevDbRef = useRef(db)
+  const lastSyncRef = useRef<Promise<SyncResult>>(Promise.resolve({ remap: {}, errors: [] }))
 
-  const update = (next: DB) => { setDb(next); saveDB(next) }
+  // 第 3 階段：update() 同時寫本機快取與 Supabase（管理員）。
+  // 雲端同步失敗不擋畫面，只顯示提醒，本機資料已先存好。
+  const update = (next: DB) => {
+    const prev = prevDbRef.current
+    prevDbRef.current = next
+    setDb(next); saveDB(next)
+    if (isSupabaseConfigured && session?.role === 'admin' && session.userId) {
+      const ownerId = session.userId
+      const p = syncDbChanges(prev, next, ownerId).then(({ remap, errors }) => {
+        if (Object.keys(remap).length > 0) {
+          setDb(cur => { const fixed = applyIdRemap(cur, remap); prevDbRef.current = fixed; saveDB(fixed); return fixed })
+        }
+        setSyncError(errors.length ? `雲端同步部分失敗（已保留本機資料）：${errors.slice(0, 3).join('；')}` : '')
+        return { remap, errors }
+      })
+      lastSyncRef.current = p
+    } else if (isSupabaseConfigured && session?.role === 'employee') {
+      setSyncError('員工端雲端寫入尚未接通（待員工資料端點），本次回報先存本機')
+    }
+  }
+
+  async function loadRemoteAfterLogin(userId: string) {
+    setLoading(true)
+    try {
+      const { db: remote, warnings } = await loadRemoteDB(userId)
+      prevDbRef.current = remote; setDb(remote); saveDB(remote)
+      const notes: string[] = [...warnings]
+      const [ps, ss] = await Promise.all([fetchProjectSummaries(), fetchEmployeeSalarySummaries()])
+      setProjectSummaries(ps.rows); setSalarySummaries(ss.rows)
+      if (ps.error) notes.push(`project_summary 檢視讀取失敗：${ps.error}`)
+      if (ss.error) notes.push(`employee_salary_summary 檢視讀取失敗：${ss.error}`)
+      setSyncError(notes.slice(0, 3).join('；'))
+    } finally { setLoading(false) }
+  }
+
+  // 開啟時：管理員 session 由 supabase-js 自動留存，重新驗證後載入雲端資料；
+  // 師傅 session token 以 staff-auth validate_session 驗證。
+  useEffect(() => {
+    if (!isSupabaseConfigured) return
+    fetchStaffLoginEnabled().then(setStaffLoginEnabled)
+    ;(async () => {
+      const { data } = await supabase!.auth.getSession()
+      if (data.session?.user) {
+        const s: Session = { role: 'admin', name: data.session.user.email || '', userId: data.session.user.id }
+        setSession(s)
+        await loadRemoteAfterLogin(data.session.user.id)
+        return
+      }
+      const restored = await restoreStaffSession()
+      if (restored) {
+        setSession({ role: 'employee', name: restored.employeeName || '', employeeId: restored.employeeId, token: restored.token })
+        setSyncError('員工登入已恢復，但員工雲端資料讀取尚未開放（待新增員工資料端點），目前顯示本機資料')
+      }
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 新增員工時：先等員工列同步進 Supabase，再建立 staff_credentials 登入帳號
+  // （staff_manage_account 要求員工屬於該管理員，列還沒寫進去會被拒）。
+  async function createEmployeeWithAccount(e: Employee) {
+    update({ ...db, employees: [...db.employees, e] })
+    if (!isSupabaseConfigured) return
+    const r = await lastSyncRef.current
+    if (r.errors.length) throw new Error('員工資料同步失敗：' + r.errors[0])
+    await manageStaffAccount('create', { employeeId: e.id, username: e.name, password: '123456' })
+  }
+  async function resetStaffPassword(emp: Employee, pw: string) {
+    await manageStaffAccount('reset_password', { employeeId: emp.id, password: pw })
+  }
+
   const today = todayTW()
   const curPeriod = periodForDate(today)
 
-  // ---- 管理員首次設定 ----
-  const adminExists = (() => { try { return !!localStorage.getItem(ADMIN_KEY) } catch { return false } })()
-  const [setupEmail, setSetupEmail] = useState(''); const [setupPw, setSetupPw] = useState('')
-
-  async function handleAdminSetup() {
-    if (!setupEmail.includes('@') || setupPw.length < 8) { alert('請輸入 Email 與 8 碼以上高安全性密碼'); return }
-    const h = await hashPassword(setupPw)
-    localStorage.setItem(ADMIN_KEY, JSON.stringify({ email: setupEmail, hash: h }))
-    alert('管理員帳號已建立，請用該 Email 登入'); setSetupEmail(''); setSetupPw('')
-  }
-
   async function handleLogin() {
     setLoginMsg('')
-    const lock = checkLock(loginName)
-    if (lock.locked) { setLoginMsg(`帳號已鎖定，請 15 分鐘後再試（至 ${new Date(lock.until!).toLocaleTimeString('zh-TW')}）`); return }
+    if (!isSupabaseConfigured) { setLoginMsg('本機模式不支援帳號登入，請用下方「本機試用」或依 README 設定 Supabase'); return }
     if (loginRole === 'admin') {
+      if (!loginName.includes('@') || !loginPw) { setLoginMsg('請輸入管理員 Email 與密碼'); return }
       try {
-        const admin = JSON.parse(localStorage.getItem(ADMIN_KEY) || 'null')
-        if (!admin || loginName !== admin.email) { recordFail(loginName); setLoginMsg('帳號或密碼不正確'); return }
-        const h = await hashPassword(loginPw)
-        if (h !== admin.hash) { recordFail(loginName); setLoginMsg('帳號或密碼不正確'); return }
-      } catch { setLoginMsg('尚未建立管理員帳號，請先設定'); return }
-      clearLock(loginName)
-      const s: Session = { role: 'admin', name: loginName }
+        const a = await adminLogin(loginName, loginPw)
+        const s: Session = { role: 'admin', name: a.email, userId: a.userId }
+        setSession(s); if (remember) localStorage.setItem(SESSION_KEY, JSON.stringify(s))
+        await loadRemoteAfterLogin(a.userId)
+      } catch (e: any) { setLoginMsg(e?.message || '登入失敗') }
+      return
+    }
+    // 師傅登入：staff-auth Edge Function（中文帳號、六位數密碼）
+    if (!loginName) { setLoginMsg('請輸入師傅姓名'); return }
+    if (!/^\d{6}$/.test(loginPw)) { setLoginMsg('請輸入六位數數字密碼'); return }
+    try {
+      const st = await staffLogin(loginName, loginPw, remember)
+      const s: Session = { role: 'employee', name: st.employeeName || loginName, employeeId: st.employeeId, token: st.token }
       setSession(s); if (remember) localStorage.setItem(SESSION_KEY, JSON.stringify(s))
-    } else {
-      const emp = db.employees.find(e => e.loginName === loginName)
-      if (!emp || emp.status !== '在職') { recordFail(loginName); setLoginMsg(emp ? '此帳號已停用或離職，請洽老闆' : '帳號或密碼不正確'); return }
-      if (!/^\d{6}$/.test(loginPw)) { setLoginMsg('請輸入六位數數字密碼'); return }
-      const h = await hashPassword(loginPw)
-      if (h !== emp.passwordHash) { recordFail(loginName); setLoginMsg('密碼不正確'); return }
-      clearLock(loginName)
-      const s: Session = { role: 'employee', name: emp.name, employeeId: emp.id }
-      setSession(s); if (remember) localStorage.setItem(SESSION_KEY, JSON.stringify(s))
+      // 員工資料端點尚未建立（見 002_stage3_mapping.md 缺口）：先以本機資料顯示自己的紀錄。
+      setSyncError('員工登入已接通，但員工雲端資料讀取尚未開放（待新增員工資料端點），目前顯示本機資料')
+    } catch (e: any) {
+      if (e instanceof StaffLoginNotEnabledError) setLoginMsg('員工登入尚未開放，請洽老闆')
+      else setLoginMsg(e?.message || '登入失敗')
     }
   }
-  function logout() { setSession(null); localStorage.removeItem(SESSION_KEY); setTab('首頁') }
+  // 未設定 Supabase 時的本機試用入口（不建管理員帳號、不存密碼雜湊）
+  function handleLocalDemo() {
+    setSession({ role: 'admin', name: '本機試用（老闆）' }); setTab('首頁')
+  }
+  async function logout() {
+    if (session?.role === 'admin' && isSupabaseConfigured) await adminLogout()
+    if (session?.role === 'employee' && session.token) await staffLogout(session.token)
+    setSession(null); localStorage.removeItem(SESSION_KEY); setTab('首頁')
+  }
 
   const myEmp = session?.employeeId ? db.employees.find(e => e.id === session.employeeId) : undefined
   const approvedFor = (empId: string) => db.attendances.filter(a => a.employeeId === empId && a.status === '已審核')
@@ -101,14 +177,20 @@ export default function App() {
       <div className="min-h-screen bg-black text-white flex flex-col">
         <header className="p-5"><h1 className="text-3xl font-black text-yellow-400">隆誠工程管理</h1><p className="text-gray-300">隆誠工程行 · 油漆工程承攬 · {supabaseStatus()}</p></header>
         <main className="flex-1 bg-gray-100 text-black rounded-t-3xl p-5 max-w-xl w-full mx-auto">
-          {!adminExists && (
-            <section className="bg-yellow-100 border border-yellow-400 rounded-xl p-4 mb-4">
-              <h2 className="font-bold text-lg">第一次使用：先建立老闆帳號</h2>
-              <input className="w-full border rounded-lg p-3 mt-2" placeholder="管理員 Email" value={setupEmail} onChange={e => setSetupEmail(e.target.value)} />
-              <input className="w-full border rounded-lg p-3 mt-2" placeholder="高安全性密碼（8 碼以上）" type={showPw ? 'text' : 'password'} value={setupPw} onChange={e => setSetupPw(e.target.value)} />
-              <button className="w-full bg-yellow-400 font-bold rounded-lg py-3 mt-2" onClick={handleAdminSetup}>建立管理員帳號</button>
+          {isSupabaseConfigured ? (
+            <section className="bg-yellow-100 border border-yellow-400 rounded-xl p-4 mb-4 text-sm">
+              <h2 className="font-bold text-lg">老闆登入</h2>
+              <p>請用 Supabase Auth 建立的管理員 Email 登入（首次設定請在 Supabase Dashboard → Authentication 建立使用者，並確認 admin_accounts 有該使用者；App 內不再建立管理員帳號）。</p>
+              <p className="mt-1">員工登入狀態：{staffLoginEnabled === true ? '已開放' : staffLoginEnabled === false ? '尚未開放（伺服器 STAFF_LOGIN_ENABLED 未開啟）' : '未知（Edge Function 未回應）'}</p>
+            </section>
+          ) : (
+            <section className="bg-yellow-100 border border-yellow-400 rounded-xl p-4 mb-4 text-sm">
+              <h2 className="font-bold text-lg">本機模式（未設定 Supabase）</h2>
+              <p>尚未設定 VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY，資料只存本機瀏覽器。帳號登入需設定 Supabase 後才可用。</p>
+              <button className="w-full bg-yellow-400 font-bold rounded-lg py-3 mt-2" onClick={handleLocalDemo}>本機試用（以老闆身分進入）</button>
             </section>
           )}
+          {loading && <p className="font-bold text-center my-2">雲端資料載入中…</p>}
           <div className="flex gap-2 mb-4">
             <button className={`flex-1 py-3 rounded-xl font-bold ${loginRole === 'employee' ? 'bg-yellow-400' : 'bg-white border'}`} onClick={() => setLoginRole('employee')}>我是師傅</button>
             <button className={`flex-1 py-3 rounded-xl font-bold ${loginRole === 'admin' ? 'bg-yellow-400' : 'bg-white border'}`} onClick={() => setLoginRole('admin')}>我是老闆</button>
@@ -123,8 +205,8 @@ export default function App() {
           <label className="flex items-center gap-2 mt-3"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} />記住登入（只存安全憑證，不存原始密碼）</label>
           {loginMsg && <p className="text-red-600 font-bold mt-2">{loginMsg}</p>}
           <button className="w-full bg-yellow-400 font-black text-xl rounded-xl py-4 mt-4" onClick={handleLogin}>登入</button>
-          <p className="text-sm text-gray-500 mt-3">密碼連續錯誤 5 次鎖定 15 分鐘。師傅帳號由老闆在員工管理建立，離職或停用後立即無法登入。計薪期：每月 6–20 號一期、21 號–隔月 5 號一期。</p>
-          <p className="text-sm text-gray-500">Supabase 未設定時為本機模式；正式使用請依 README 設定 VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY 並執行 supabase/schema.sql。</p>
+          <p className="text-sm text-gray-500 mt-3">師傅密碼連續錯誤 5 次鎖定 15 分鐘（伺服器端）。師傅帳號由老闆在員工管理建立，離職或停用後立即無法登入。計薪期：每月 6–20 號一期、21 號–隔月 5 號一期。</p>
+          <p className="text-sm text-gray-500">Supabase 未設定時為本機模式；正式使用請依 README 設定 VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY。請勿執行 supabase/schema.sql（舊版結構，與既有表不符，見 supabase/migrations/002_stage3_mapping.md）。</p>
         </main>
       </div>
     )
@@ -132,9 +214,19 @@ export default function App() {
 
   // ---------- 師傅專用畫面（只看得到自己的出勤，不看簽名、不看營收） ----------
   if (session.role === 'employee' && myEmp) return <EmployeeView db={db} emp={myEmp} update={update} logout={logout} />
+  if (session.role === 'employee') {
+    return (
+      <div className="min-h-screen bg-black text-white flex flex-col items-center justify-center p-5">
+        <h1 className="text-2xl font-black text-yellow-400">隆誠工程管理</h1>
+        <p className="mt-3">登入成功，但找不到你的員工資料，請洽老闆確認員工建檔。</p>
+        {syncError && <p className="text-sm text-gray-300 mt-2">{syncError}</p>}
+        <button className="bg-yellow-400 text-black font-bold rounded-lg px-6 py-3 mt-4" onClick={logout}>登出</button>
+      </div>
+    )
+  }
 
   // ---------- 老闆管理畫面 ----------
-  return <AdminView db={db} update={update} tab={tab} setTab={setTab} logout={logout} unpaidFor={unpaidFor} totalUnpaid={totalUnpaid} />
+  return <AdminView db={db} update={update} tab={tab} setTab={setTab} logout={logout} unpaidFor={unpaidFor} totalUnpaid={totalUnpaid} projectSummaries={projectSummaries} salarySummaries={salarySummaries} syncError={syncError} createEmployeeWithAccount={createEmployeeWithAccount} resetStaffPassword={resetStaffPassword} />
 }
 
 // ================= 師傅畫面 =================
@@ -210,7 +302,7 @@ function EmployeeView({ db, emp, update, logout }: { db: DB; emp: Employee; upda
 }
 
 // ================= 老闆管理畫面 =================
-function AdminView({ db, update, tab, setTab, logout, unpaidFor, totalUnpaid }: { db: DB; update: (d: DB) => void; tab: string; setTab: (t: string) => void; logout: () => void; unpaidFor: (id: string) => number; totalUnpaid: number }) {
+function AdminView({ db, update, tab, setTab, logout, unpaidFor, totalUnpaid, projectSummaries, salarySummaries, syncError, createEmployeeWithAccount, resetStaffPassword }: { db: DB; update: (d: DB) => void; tab: string; setTab: (t: string) => void; logout: () => void; unpaidFor: (id: string) => number; totalUnpaid: number; projectSummaries: ProjectSummaryRow[]; salarySummaries: EmployeeSalarySummaryRow[]; syncError: string; createEmployeeWithAccount: (e: Employee) => Promise<void>; resetStaffPassword: (emp: Employee, pw: string) => Promise<void> }) {
   const today = todayTW()
   const month = today.slice(0, 7)
   const todayAtt = db.attendances.filter(a => a.date === today)
@@ -226,25 +318,25 @@ function AdminView({ db, update, tab, setTab, logout, unpaidFor, totalUnpaid }: 
       <header className="p-4 flex justify-between items-center"><div><h1 className="text-2xl font-black text-yellow-400">隆誠工程管理</h1><p className="text-sm text-gray-300">隆誠工程行 · {supabaseStatus()} · {isSupabaseConfigured ? '' : '本機模式，正式請設定 Supabase'}</p></div><button className="bg-gray-700 rounded-lg px-3 py-2" onClick={logout}>登出</button></header>
       <nav className="flex flex-wrap gap-2 px-4 pb-3">{tabs.map(t => <button key={t} className={`px-4 py-2 rounded-xl font-bold ${tab === t ? 'bg-yellow-400 text-black' : 'bg-gray-800'}`} onClick={() => setTab(t)}>{t}</button>)}</nav>
       <main className="bg-gray-100 text-black rounded-t-3xl p-4 min-h-screen">
-        {tab === '首頁' && <Home db={db} todayAtt={todayAtt} pending={pending} activeProjects={activeProjects} monthReceipts={monthReceipts} monthExpenses={monthExpenses} outstanding={outstanding} totalUnpaid={totalUnpaid} setTab={setTab} />}
+        {tab === '首頁' && <Home db={db} todayAtt={todayAtt} pending={pending} activeProjects={activeProjects} monthReceipts={monthReceipts} monthExpenses={monthExpenses} outstanding={outstanding} totalUnpaid={totalUnpaid} setTab={setTab} projectSummaries={projectSummaries} />}
         {tab === '工程' && <Projects db={db} update={update} />}
-        {tab === '員工' && <Employees db={db} update={update} />}
+        {tab === '員工' && <Employees db={db} update={update} supabaseMode={isSupabaseConfigured} createEmployeeWithAccount={createEmployeeWithAccount} resetStaffPassword={resetStaffPassword} />}
         {tab === '出勤派工' && <AttendanceAdmin db={db} update={update} />}
-        {tab === '薪資' && <SalaryAdmin db={db} update={update} unpaidFor={unpaidFor} />}
+        {tab === '薪資' && <SalaryAdmin db={db} update={update} unpaidFor={unpaidFor} salarySummaries={salarySummaries} />}
         {tab === '報價' && <Quotes db={db} update={update} />}
         {tab === '丈量' && <Measurements db={db} update={update} />}
         {tab === '支出' && <Expenses db={db} update={update} />}
         {tab === '請款' && <Receipts db={db} update={update} />}
         {tab === '財務' && <Finance db={db} />}
         {tab === '照片' && <Photos db={db} />}
-        {tab === '設定' && <SettingsView db={db} update={update} />}
+        {tab === '設定' && <SettingsView db={db} update={update} syncError={syncError} />}
         {tab === '備份' && <Backup db={db} update={update} />}
       </main>
     </div>
   )
 }
 
-function Home({ db, todayAtt, pending, activeProjects, monthReceipts, monthExpenses, outstanding, totalUnpaid, setTab }: any) {
+function Home({ db, todayAtt, pending, activeProjects, monthReceipts, monthExpenses, outstanding, totalUnpaid, setTab, projectSummaries }: any) {
   const cards: [string, string][] = [
     ['今日出勤', `${todayAtt.length} 人`], ['施工中工程', `${activeProjects.length} 件`], ['待審核出勤', `${pending.length} 筆`],
     ['本月營收（已收款）', ntd(monthReceipts)], ['本月支出', ntd(monthExpenses)], ['本月利潤', ntd(monthReceipts - monthExpenses)],
@@ -253,6 +345,18 @@ function Home({ db, todayAtt, pending, activeProjects, monthReceipts, monthExpen
   return (
     <div>
       <h2 className="font-black text-2xl mb-3">公司營運首頁</h2>
+      {projectSummaries && projectSummaries.length > 0 && (
+        <section className="bg-white rounded-xl p-4 mb-3">
+          <h3 className="font-bold">各工程預估利潤（Supabase project_summary 檢視，合約金額－出勤工資－支出）</h3>
+          <p className="text-xs text-gray-500">檢視數字為準，不在前端重算；勞務成本與實際發薪是不同統計，不重複計入成本。</p>
+          {projectSummaries.map((s: ProjectSummaryRow) => (
+            <div key={s.project_id} className="flex justify-between border-t py-2 text-sm">
+              <span>{s.project_name} · 合約 {ntd(s.contract_amount)} · 人工 {ntd(s.labor_cost)} · 支出 {ntd(s.expense_cost)} · 已收 {ntd(s.received_total)}</span>
+              <b>{ntd(s.estimated_profit)}</b>
+            </div>
+          ))}
+        </section>
+      )}
       <p className="text-sm mb-3">今日派工：{db.dispatches.filter((d: any) => d.date === todayTW()).map((d: any) => `${d.projectName}`).join('、') || '尚未派工'}</p>
       <div className="grid grid-cols-2 gap-3">{cards.map(([k, v]) => <div key={k} className="bg-white rounded-xl p-4"><div className="text-gray-500">{k}</div><div className="text-2xl font-black">{v}</div></div>)}</div>
       <div className="grid grid-cols-2 gap-2 mt-4">
@@ -311,18 +415,31 @@ function Projects({ db, update }: { db: DB; update: (d: DB) => void }) {
   )
 }
 
-function Employees({ db, update }: { db: DB; update: (d: DB) => void }) {
+function Employees({ db, update, supabaseMode, createEmployeeWithAccount, resetStaffPassword }: { db: DB; update: (d: DB) => void; supabaseMode: boolean; createEmployeeWithAccount: (e: Employee) => Promise<void>; resetStaffPassword: (emp: Employee, pw: string) => Promise<void> }) {
   const [name, setName] = useState(''); const [phone, setPhone] = useState(''); const [wage, setWage] = useState(3100); const [salaryType, setSalaryType] = useState<'日薪' | '月薪'>('日薪')
   async function add() {
     if (!name) { alert('請輸入姓名'); return }
-    const h = await hashPassword('123456')
-    const e: Employee = { id: uid(), code: nextCode('E', db.employees.length + 1), name, phone, position: '師傅', salaryType, dailyWage: wage, monthlyWage: wage * 22, overtimeRate: db.settings.defaultOvertimeRate, hireDate: todayTW(), status: '在職', loginName: name, passwordHash: h, note: '' }
-    update({ ...db, employees: [...db.employees, e] }); alert(`${name} 已建立，預設密碼 123456（六位數），請請他登入後由你協助改密碼，或在下方重設`); setName(''); setPhone('')
+    // 員工登入帳號在 staff_credentials（獨立表），不在 employees 表；
+    // 由 staff-auth Edge Function 建立（createEmployeeWithAccount 會先等員工列同步完成）。
+    const e: Employee = { id: uid(), code: nextCode('E', db.employees.length + 1), name, phone, position: '師傅', salaryType, dailyWage: wage, monthlyWage: wage * 22, overtimeRate: db.settings.defaultOvertimeRate, hireDate: todayTW(), status: '在職', note: '' }
+    if (!supabaseMode) {
+      update({ ...db, employees: [...db.employees, e] })
+      alert(`${name} 已建立（本機模式：員工登入帳號需設定 Supabase 後才可建立）`)
+    } else {
+      try {
+        await createEmployeeWithAccount(e)
+        alert(`${name} 已建立，員工登入帳號預設密碼 123456（六位數），請請他登入後由你協助改密碼，或在下方重設`)
+      } catch (err: any) {
+        alert(`${name} 員工資料已建立，但員工登入帳號建立失敗：${err?.message || err}，請到 Supabase 確認 staff-auth 設定`)
+      }
+    }
+    setName(''); setPhone('')
   }
   async function resetPw(emp: Employee) {
+    if (!supabaseMode) { alert('本機模式不支援重設員工密碼，請先設定 Supabase'); return }
     const pw = prompt('輸入新六位數密碼', '123456'); if (!pw || !/^\d{6}$/.test(pw)) { alert('請輸入六位數數字密碼'); return }
-    const h = await hashPassword(pw)
-    update({ ...db, employees: db.employees.map(x => x.id === emp.id ? { ...x, passwordHash: h } : x) }); alert('密碼已重設（雜湊儲存，不留明文）')
+    try { await resetStaffPassword(emp, pw); alert('密碼已重設（伺服器端雜湊儲存，不留明文；舊 session 已撤銷）') }
+    catch (err: any) { alert(`重設失敗：${err?.message || err}`) }
   }
   return (
     <div>
@@ -389,7 +506,7 @@ function AttendanceAdmin({ db, update }: { db: DB; update: (d: DB) => void }) {
   )
 }
 
-function SalaryAdmin({ db, update, unpaidFor }: { db: DB; update: (d: DB) => void; unpaidFor: (id: string) => number }) {
+function SalaryAdmin({ db, update, unpaidFor, salarySummaries }: { db: DB; update: (d: DB) => void; unpaidFor: (id: string) => number; salarySummaries: EmployeeSalarySummaryRow[] }) {
   const today = todayTW(); const [periodKey, setPeriodKey] = useState(periodForDate(today).key)
   const periods = useMemo(() => listPeriods(today, 3, 3), [today])
   const period = periods.find(p => p.key === periodKey) || periodForDate(today)
@@ -401,7 +518,7 @@ function SalaryAdmin({ db, update, unpaidFor }: { db: DB; update: (d: DB) => voi
   const unpaid = emp ? unpaidFor(emp.id) : 0
   function pay() {
     if (!emp || !amount || !sig) { alert('請選員工、輸入金額並請員工簽名'); return }
-    const rec: SalaryPayment = { id: uid(), employeeId: emp.id, employeeName: emp.name, date: today, amount, method, note, signatureDataUrl: sig, signedAt: new Date().toISOString() }
+    const rec: SalaryPayment = { id: uid(), employeeId: emp.id, employeeName: emp.name, date: today, amount, method, note, signatureData: sig, signedAt: new Date().toISOString() }
     update({ ...db, payments: [...db.payments, rec] }); setAmount(0); setNote(''); setSig(''); alert('已儲存付款紀錄，簽名與付款永久關聯')
   }
   return (
@@ -420,8 +537,19 @@ function SalaryAdmin({ db, update, unpaidFor }: { db: DB; update: (d: DB) => voi
         <button className="w-full bg-yellow-400 font-black rounded-lg py-3" onClick={pay}>儲存付款紀錄</button>
       </div>
       <h3 className="font-bold mt-4">簽名紀錄（僅老闆可見）</h3>
+      {salarySummaries && salarySummaries.length > 0 && (
+        <div className="bg-white rounded-xl p-4 mt-2">
+          <h4 className="font-bold">雲端薪資總數（employee_salary_summary 檢視，不在前端重算）</h4>
+          {salarySummaries.map(s => (
+            <div key={s.employee_id} className="flex justify-between border-t py-2 text-sm">
+              <span>{s.employee_name} · 共 {s.total_work_days} 天 · 加班 {s.total_overtime_hours} 小時</span>
+              <span>應付 {ntd(s.total_salary)} · 已付 {ntd(s.total_paid)} · 未付 {ntd(s.unpaid_salary)}</span>
+            </div>
+          ))}
+        </div>
+      )}
       {db.payments.map(p => (
-        <div key={p.id} className="bg-white rounded-xl p-4 mt-2"><div>{p.date} · {p.employeeName} · {ntd(p.amount)} · {p.method} · {p.note}</div>{p.signatureDataUrl && <img src={p.signatureDataUrl} alt="簽名" className="border bg-white mt-2 w-64" />}<div className="text-xs text-gray-500">簽收時間 {new Date(p.signedAt).toLocaleString('zh-TW')}</div></div>
+        <div key={p.id} className="bg-white rounded-xl p-4 mt-2"><div>{p.date} · {p.employeeName} · {ntd(p.amount)} · {p.method} · {p.note}</div>{p.signatureData && <img src={p.signatureData} alt="簽名" className="border bg-white mt-2 w-64" />}<div className="text-xs text-gray-500">簽收時間 {new Date(p.signedAt).toLocaleString('zh-TW')}</div></div>
       ))}
       <h3 className="font-bold mt-4">各員工未付薪資</h3>
       {db.employees.map(e => <div key={e.id} className="bg-white rounded-lg p-3 mt-2 flex justify-between"><span>{e.name}</span><b>{ntd(unpaidFor(e.id))}</b></div>)}
@@ -567,11 +695,14 @@ function Photos({ db }: { db: DB }) {
   )
 }
 
-function SettingsView({ db, update }: { db: DB; update: (d: DB) => void }) {
+function SettingsView({ db, update, syncError }: { db: DB; update: (d: DB) => void; syncError: string }) {
   const [s, setS] = useState(db.settings)
   return (
     <div><h2 className="font-black text-2xl">系統設定</h2>
       <div className="bg-white rounded-xl p-4 mt-3 space-y-2">
+        <p className="text-sm font-bold">Supabase 狀態：{supabaseStatus()}。{isSupabaseConfigured ? '已連接既有專案 hjqhwdbptxlweauqebof，資料寫入雲端（owner_id 隔離）。' : '未設定，本機模式。'}</p>
+        {syncError && <p className="text-sm text-red-600 font-bold">{syncError}</p>}
+        {!isSupabaseConfigured && <p className="text-sm text-gray-500">正式使用請在 .env 填 VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY（不要把 service_role key 放進前端）。</p>}
         <input className="w-full border rounded-lg p-3" placeholder="公司名稱" value={s.companyName} onChange={e => setS({ ...s, companyName: e.target.value })} />
         <input className="w-full border rounded-lg p-3" placeholder="統編" value={s.taxId} onChange={e => setS({ ...s, taxId: e.target.value })} />
         <input className="w-full border rounded-lg p-3" placeholder="地址" value={s.address} onChange={e => setS({ ...s, address: e.target.value })} />
@@ -583,7 +714,7 @@ function SettingsView({ db, update }: { db: DB; update: (d: DB) => void }) {
         <label className="block">預設加班費率（每小時）<input className="w-full border rounded-lg p-3" type="number" value={s.defaultOvertimeRate} onChange={e => setS({ ...s, defaultOvertimeRate: Number(e.target.value) })} /></label>
         <button className="w-full bg-yellow-400 font-bold rounded-lg py-3" onClick={() => update({ ...db, settings: s })}>儲存設定</button>
       </div>
-      <p className="text-sm text-gray-500 mt-2">Supabase 狀態：{supabaseStatus()}。常用施工項目與報價單價請在報價頁直接輸入，系統會保留在報價紀錄中。</p>
+      <p className="text-sm text-gray-500 mt-2">常用施工項目與報價單價請在報價頁直接輸入，系統會保留在報價紀錄中。已知限制見 README 第 3 階段狀態。</p>
     </div>
   )
 }

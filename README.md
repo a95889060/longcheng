@@ -2,9 +2,33 @@
 
 黑黃專業工程風，繁體中文、新台幣、台灣時區 UTC+8。管理員與師傅權限分離，師傅只看得到自己的出勤，領薪簽名只在老闆端顯示。
 
+## 第 3 階段狀態（2026-12-11，程式接線已完成，未上線、未推送）
+
+- **已接線**：新版 Vite App 從 localStorage 改接既有 Supabase 專案
+  `hjqhwdbptxlweauqebof`，表名一律用既有舊名（`attendance` 單數、`payments` 工程收款、
+  `quotations` 逐項列、`salary_payments` 簽名存 `signature_data` 文字），
+  對照層見 `src/lib/mapping.ts`，完整對照與缺口見
+  `supabase/migrations/002_stage3_mapping.md`（說明文件，不是 SQL，不要執行）。
+- **管理員登入**：Supabase Auth Email＋密碼，登入後打 staff-management Edge Function
+  `check` 確認 admin_accounts，失敗就登出；App 內不再建立管理員帳號。
+  寫入一律帶 `owner_id`（多管理員隔離，沿用既有 RLS）。
+- **師傅登入**：走 staff-auth Edge Function（中文帳號、六位數密碼），鎖定在伺服器端；
+  伺服器 `STAFF_LOGIN_ENABLED` 目前為 false，程式會顯示「員工登入尚未開放」。
+- **統計讀檢視**：工程預估利潤讀 `project_summary`、薪資總數讀
+  `employee_salary_summary`，前端不重算總數；勞務成本與實際發薪分開計算。
+- **本機模式保留**：未填 `VITE_SUPABASE_URL`／`VITE_SUPABASE_ANON_KEY` 時仍可建置、
+  開啟與本機試用；設定頁誠實顯示「已連接／未設定」。
+- **已知限制**：Edge Function CORS 目前只允許舊版網域（見下）；員工端雲端資料讀取尚無端點；
+  上午／下午半天讀回時一律視為上午半天；照片不上雲端；GPS、LINE、原生 PDF／Excel 未做。
+  詳見「尚未完全做到」與 `002_stage3_mapping.md` §六。
+
 ## 已實作（對照需求）
 
-- **登入與權限**：老闆 Email＋高安全性密碼；師傅中文帳號＋六位數數字密碼；密碼 SHA-256 雜湊儲存（不存明文）；連續錯誤 5 次鎖定 15 分鐘；記住登入只存工作階段憑證；離職／停用立即無法登入；師傅端伺服器邏輯上只回傳自己的資料（Supabase RLS 見 `supabase/schema.sql`）。
+- **登入與權限**：老闆 Supabase Auth Email＋密碼（登入後以 staff-management `check`
+  確認管理員身分）；師傅中文帳號＋六位數數字密碼（staff-auth Edge Function，
+  伺服器端鎖定：連續錯誤 5 次鎖 15 分鐘）；記住登入（管理員由 supabase-js 留存
+  session，師傅 token 30 天／12 小時）；離職／停用立即無法登入；師傅端只看得到
+  自己的出勤，領薪簽名只在老闆端顯示。
 - **計薪期**：每月 6–20 號一期、21 號–隔月 5 號一期（`src/lib/payPeriod.ts`），師傅查詢顯示天數與可領金額。
 - **出勤**：全天／上午半天／下午半天／加班，加班時數自填；防重複回報；同一天跨工地可各記半天；同一天正常工數超過 1 工提醒老闆；審核後員工不可改。
 - **薪資**：日薪 ×1、半天 ×0.5、加班時數 × 管理員設定的加班費率；月薪不套用日薪公式；未付薪資自動計算。
@@ -15,16 +39,22 @@
 ## 尚未完全做到、需你確認的限制
 
 1. **LINE 傳送報價單**：App 內不直接串 LINE，請先列印存 PDF 再用 LINE 傳送（需 LINE 官方帳號另行申請）。
-2. **照片雲端儲存**：目前照片以本機上傳暫存；正式 Supabase 上線後請改用 Storage 儲存桶（schema 已預留 `photo_url` / `receipt_url` / `signature_url`）。
+2. **照片雲端儲存**：目前照片以本機上傳暫存；既有 `attendance`、`expenses` 表沒有照片欄位，正式做法是改用 Supabase Storage 儲存桶（未做）。
 3. **月薪制細算**：月薪員工的勞健保、請假扣薪等細則未內建，請依公司規定在薪資頁人工確認。
 4. **正式 PDF／Excel 報表**：報價與薪資明細可用瀏覽器列印存 PDF；出勤可匯出 CSV 在 Excel 製圖，尚未內建伺服器端 Excel 產生器。
+5. **員工登入尚未開放**：staff-auth 的 `STAFF_LOGIN_ENABLED` 目前為 false，需老闆在 Supabase Edge Function 環境變數改為 true 才開放；開放前 App 會顯示「員工登入尚未開放」。
+6. **Edge Function CORS 只允許舊版網域**：staff-auth、staff-management 目前只允許來源 `https://longcheng-app.a95889060.workers.dev`，從本機或新部署網域呼叫會回 403，需在 Supabase Dashboard 更新 Edge Function 允許來源（改後端並重新部署，本次未做）。
+7. **員工端雲端資料尚無端點**：師傅登入成功後，雲端出勤／薪資讀取與寫入尚未接通（既有 RLS 不允許師傅直接讀表，staff-auth 也無讀取動作），目前先顯示本機資料；需新增 Edge Function 動作或 RLS 政策（待確認方案）。
+8. **欄位對照缺口**：上午／下午半天讀回一律視為上午半天；報價單頭與請款狀態靠 notes JSON envelope 保留；`salary_payments.payment_method` 的 `bank_transfer` 取值為假設，待驗證。詳見 `supabase/migrations/002_stage3_mapping.md` §六。
+9. **GPS 打卡未做**：出勤不記錄時間與位置（依既定規則，師傅打卡不記錄時間）。
 
-## 1. 建立 Supabase 專案
+## 1. Supabase 專案（沿用既有專案，不要新建、不要執行 schema.sql）
 
-1. 到 https://supabase.com 建立免費專案（Free 方案即可起步）。
-2. 左側 SQL Editor → New query，貼上 `supabase/schema.sql` 全部內容執行。
-3. 需要示範資料再執行 `supabase/seed.sql`（示範員工密碼請在 App 內重設，正式使用請刪除示範資料）。
-4. Settings → API，抄下 Project URL 與 anon public key。**不要把 service_role key 放進前端。**
+1. 沿用既有專案 `hjqhwdbptxlweauqebof`（https://hjqhwdbptxlweauqebof.supabase.co）。
+2. 第 1 階段（只加欄位）與第 2 階段（補 RLS）已在 Supabase Dashboard 執行完成，政策總數 22 條。
+3. **不要執行 `supabase/schema.sql`**：它是舊版設計（`attendances`、`receipts`、`quotes`、`employees` 含 login_name／password_hash、`signature_url`），與既有表不符；正確對照見 `supabase/migrations/002_stage3_mapping.md`。
+4. Settings → API，抄下 Project URL 與 anon public key，填進 `.env`（`VITE_SUPABASE_URL`、`VITE_SUPABASE_ANON_KEY`）。**不要把 service_role key 放進前端。**
+5. 管理員帳號：先在 Supabase Dashboard → Authentication 建立使用者，並確認 `admin_accounts` 有對應 `user_id`，再用該 Email 登入 App。
 
 ## 2. 本機執行
 
@@ -37,9 +67,9 @@ npm run dev
 # 開 http://localhost:5173
 ```
 
-未填 Supabase 時為本機模式（localStorage），方便先試用；填好後請重新整理，設定頁會顯示「已連接 Supabase」。
+未填 Supabase 時為本機模式（localStorage），方便先試用（登入頁有「本機試用」入口）；填好後請重新整理，設定頁會顯示「已連接 Supabase」。
 
-第一次使用：先建立老闆帳號（Email＋8 碼以上密碼），再到員工管理新增師傅（預設密碼 123456，請立即重設為六位數）。
+第一次使用（已設定 Supabase）：用 Supabase Auth 建立的管理員 Email 登入，再到員工管理新增師傅（預設密碼 123456，請立即重設為六位數；員工登入帳號由 staff-auth 建立在 `staff_credentials`）。
 
 ## 3. 建置與部署
 
@@ -77,7 +107,8 @@ package.json  vite.config.ts  index.html  .env.example
 public/manifest.webmanifest
 src/main.tsx  src/App.tsx  src/index.css
 src/lib/types.ts  src/lib/payPeriod.ts  src/lib/salary.ts
-src/lib/supabase.ts  src/lib/store.ts
-supabase/schema.sql  supabase/seed.sql
+src/lib/supabase.ts  src/lib/store.ts  src/lib/mapping.ts  src/lib/remote.ts  src/lib/auth.ts
+supabase/migrations/001_stage1_add_only.sql  supabase/migrations/002_stage3_mapping.md
+supabase/schema.sql（舊版結構，留作對照，勿執行）  supabase/seed.sql（示範資料，勿直接用）
 README.md
 ```
