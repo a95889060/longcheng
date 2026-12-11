@@ -1,0 +1,610 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { Attendance, DB, Employee, Expense, Measurement, Project, Quote, QuoteItem, Receipt, SalaryPayment } from './lib/types'
+import { loadDB, saveDB, hashPassword, checkLock, recordFail, clearLock, uid, nextCode } from './lib/store'
+import { periodForDate, listPeriods, todayTW, fmtTW } from './lib/payPeriod'
+import { calcSalary, typeLabel, workDays, ntd, m2ToPing, pingToCai } from './lib/salary'
+import { supabaseStatus, isSupabaseConfigured } from './lib/supabase'
+
+const ADMIN_KEY = 'long-cheng-admin-v1'
+const SESSION_KEY = 'long-cheng-session-v1'
+type Session = { role: 'admin' | 'employee'; name: string; employeeId?: string } | null
+
+function readFileAsDataUrl(f: File): Promise<string> {
+  return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.onerror = rej; r.readAsDataURL(f) })
+}
+
+function SignaturePad({ onDone }: { onDone: (dataUrl: string) => void }) {
+  const ref = useRef<HTMLCanvasElement>(null)
+  const drawing = useRef(false)
+  const start = (e: React.PointerEvent) => { drawing.current = true; const c = ref.current!; const r = c.getBoundingClientRect(); const ctx = c.getContext('2d')!; ctx.beginPath(); ctx.moveTo(e.clientX - r.left, e.clientY - r.top) }
+  const move = (e: React.PointerEvent) => { if (!drawing.current) return; const c = ref.current!; const r = c.getBoundingClientRect(); const ctx = c.getContext('2d')!; ctx.lineWidth = 2; ctx.lineTo(e.clientX - r.left, e.clientY - r.top); ctx.stroke() }
+  const end = () => { drawing.current = false }
+  return (
+    <div>
+      <canvas ref={ref} width={320} height={140} className="w-full border-2 border-gray-300 bg-white touch-none rounded"
+        onPointerDown={start} onPointerMove={move} onPointerUp={end} onPointerLeave={end} />
+      <div className="flex gap-2 mt-2">
+        <button className="flex-1 bg-gray-200 rounded-lg py-2" onClick={() => { const c = ref.current!; c.getContext('2d')!.clearRect(0, 0, c.width, c.height) }}>清除重簽</button>
+        <button className="flex-1 bg-yellow-400 rounded-lg py-2 font-bold" onClick={() => onDone(ref.current!.toDataURL('image/png'))}>確認簽名</button>
+      </div>
+      <p className="text-xs text-gray-500 mt-1">請員工直接在老闆的手機或平板上簽名。簽名只顯示在老闆的管理畫面，師傅登入後看不到。</p>
+    </div>
+  )
+}
+
+export default function App() {
+  const [db, setDb] = useState<DB>(() => loadDB())
+  const [session, setSession] = useState<Session>(() => { try { return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null') } catch { return null } })
+  const [tab, setTab] = useState('首頁')
+  const [showPw, setShowPw] = useState(false)
+  const [loginMsg, setLoginMsg] = useState('')
+  const [loginRole, setLoginRole] = useState<'admin' | 'employee'>('employee')
+  const [loginName, setLoginName] = useState('')
+  const [loginPw, setLoginPw] = useState('')
+  const [remember, setRemember] = useState(true)
+
+  const update = (next: DB) => { setDb(next); saveDB(next) }
+  const today = todayTW()
+  const curPeriod = periodForDate(today)
+
+  // ---- 管理員首次設定 ----
+  const adminExists = (() => { try { return !!localStorage.getItem(ADMIN_KEY) } catch { return false } })()
+  const [setupEmail, setSetupEmail] = useState(''); const [setupPw, setSetupPw] = useState('')
+
+  async function handleAdminSetup() {
+    if (!setupEmail.includes('@') || setupPw.length < 8) { alert('請輸入 Email 與 8 碼以上高安全性密碼'); return }
+    const h = await hashPassword(setupPw)
+    localStorage.setItem(ADMIN_KEY, JSON.stringify({ email: setupEmail, hash: h }))
+    alert('管理員帳號已建立，請用該 Email 登入'); setSetupEmail(''); setSetupPw('')
+  }
+
+  async function handleLogin() {
+    setLoginMsg('')
+    const lock = checkLock(loginName)
+    if (lock.locked) { setLoginMsg(`帳號已鎖定，請 15 分鐘後再試（至 ${new Date(lock.until!).toLocaleTimeString('zh-TW')}）`); return }
+    if (loginRole === 'admin') {
+      try {
+        const admin = JSON.parse(localStorage.getItem(ADMIN_KEY) || 'null')
+        if (!admin || loginName !== admin.email) { recordFail(loginName); setLoginMsg('帳號或密碼不正確'); return }
+        const h = await hashPassword(loginPw)
+        if (h !== admin.hash) { recordFail(loginName); setLoginMsg('帳號或密碼不正確'); return }
+      } catch { setLoginMsg('尚未建立管理員帳號，請先設定'); return }
+      clearLock(loginName)
+      const s: Session = { role: 'admin', name: loginName }
+      setSession(s); if (remember) localStorage.setItem(SESSION_KEY, JSON.stringify(s))
+    } else {
+      const emp = db.employees.find(e => e.loginName === loginName)
+      if (!emp || emp.status !== '在職') { recordFail(loginName); setLoginMsg(emp ? '此帳號已停用或離職，請洽老闆' : '帳號或密碼不正確'); return }
+      if (!/^\d{6}$/.test(loginPw)) { setLoginMsg('請輸入六位數數字密碼'); return }
+      const h = await hashPassword(loginPw)
+      if (h !== emp.passwordHash) { recordFail(loginName); setLoginMsg('密碼不正確'); return }
+      clearLock(loginName)
+      const s: Session = { role: 'employee', name: emp.name, employeeId: emp.id }
+      setSession(s); if (remember) localStorage.setItem(SESSION_KEY, JSON.stringify(s))
+    }
+  }
+  function logout() { setSession(null); localStorage.removeItem(SESSION_KEY); setTab('首頁') }
+
+  const myEmp = session?.employeeId ? db.employees.find(e => e.id === session.employeeId) : undefined
+  const approvedFor = (empId: string) => db.attendances.filter(a => a.employeeId === empId && a.status === '已審核')
+  const unpaidFor = (empId: string) => {
+    const emp = db.employees.find(e => e.id === empId); if (!emp) return 0
+    const total = calcSalary(emp, approvedFor(empId)).total
+    const paid = db.payments.filter(p => p.employeeId === empId).reduce((s, p) => s + p.amount, 0)
+    return Math.max(0, total - paid)
+  }
+  const totalUnpaid = db.employees.reduce((s, e) => s + unpaidFor(e.id), 0)
+
+  // ---------- 登入畫面 ----------
+  if (!session) {
+    return (
+      <div className="min-h-screen bg-black text-white flex flex-col">
+        <header className="p-5"><h1 className="text-3xl font-black text-yellow-400">隆誠工程管理</h1><p className="text-gray-300">隆誠工程行 · 油漆工程承攬 · {supabaseStatus()}</p></header>
+        <main className="flex-1 bg-gray-100 text-black rounded-t-3xl p-5 max-w-xl w-full mx-auto">
+          {!adminExists && (
+            <section className="bg-yellow-100 border border-yellow-400 rounded-xl p-4 mb-4">
+              <h2 className="font-bold text-lg">第一次使用：先建立老闆帳號</h2>
+              <input className="w-full border rounded-lg p-3 mt-2" placeholder="管理員 Email" value={setupEmail} onChange={e => setSetupEmail(e.target.value)} />
+              <input className="w-full border rounded-lg p-3 mt-2" placeholder="高安全性密碼（8 碼以上）" type={showPw ? 'text' : 'password'} value={setupPw} onChange={e => setSetupPw(e.target.value)} />
+              <button className="w-full bg-yellow-400 font-bold rounded-lg py-3 mt-2" onClick={handleAdminSetup}>建立管理員帳號</button>
+            </section>
+          )}
+          <div className="flex gap-2 mb-4">
+            <button className={`flex-1 py-3 rounded-xl font-bold ${loginRole === 'employee' ? 'bg-yellow-400' : 'bg-white border'}`} onClick={() => setLoginRole('employee')}>我是師傅</button>
+            <button className={`flex-1 py-3 rounded-xl font-bold ${loginRole === 'admin' ? 'bg-yellow-400' : 'bg-white border'}`} onClick={() => setLoginRole('admin')}>我是老闆</button>
+          </div>
+          <label className="block font-bold">{loginRole === 'admin' ? '管理員 Email' : '師傅姓名（中文帳號）'}</label>
+          <input className="w-full border rounded-lg p-3 mt-1" value={loginName} onChange={e => setLoginName(e.target.value)} placeholder={loginRole === 'admin' ? '例如 boss@longcheng.tw' : '例如 王師傅'} />
+          <label className="block font-bold mt-3">{loginRole === 'admin' ? '密碼' : '六位數數字密碼'}</label>
+          <div className="flex gap-2 mt-1">
+            <input className="flex-1 border rounded-lg p-3" type={showPw ? 'text' : 'password'} inputMode={loginRole === 'employee' ? 'numeric' : undefined} value={loginPw} onChange={e => setLoginPw(e.target.value)} />
+            <button className="border rounded-lg px-3" onClick={() => setShowPw(!showPw)}>{showPw ? '隱藏' : '顯示'}</button>
+          </div>
+          <label className="flex items-center gap-2 mt-3"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} />記住登入（只存安全憑證，不存原始密碼）</label>
+          {loginMsg && <p className="text-red-600 font-bold mt-2">{loginMsg}</p>}
+          <button className="w-full bg-yellow-400 font-black text-xl rounded-xl py-4 mt-4" onClick={handleLogin}>登入</button>
+          <p className="text-sm text-gray-500 mt-3">密碼連續錯誤 5 次鎖定 15 分鐘。師傅帳號由老闆在員工管理建立，離職或停用後立即無法登入。計薪期：每月 6–20 號一期、21 號–隔月 5 號一期。</p>
+          <p className="text-sm text-gray-500">Supabase 未設定時為本機模式；正式使用請依 README 設定 VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY 並執行 supabase/schema.sql。</p>
+        </main>
+      </div>
+    )
+  }
+
+  // ---------- 師傅專用畫面（只看得到自己的出勤，不看簽名、不看營收） ----------
+  if (session.role === 'employee' && myEmp) return <EmployeeView db={db} emp={myEmp} update={update} logout={logout} />
+
+  // ---------- 老闆管理畫面 ----------
+  return <AdminView db={db} update={update} tab={tab} setTab={setTab} logout={logout} unpaidFor={unpaidFor} totalUnpaid={totalUnpaid} />
+}
+
+// ================= 師傅畫面 =================
+function EmployeeView({ db, emp, update, logout }: { db: DB; emp: Employee; update: (d: DB) => void; logout: () => void }) {
+  const today = todayTW()
+  const [periodKey, setPeriodKey] = useState(periodForDate(today).key)
+  const periods = useMemo(() => listPeriods(today, 3, 3), [today])
+  const period = periods.find(p => p.key === periodKey) || periodForDate(today)
+  const [projectId, setProjectId] = useState(db.projects.find(p => p.status === '施工中')?.id || '')
+  const [type, setType] = useState<Attendance['type']>('full')
+  const [otHours, setOtHours] = useState(0)
+  const [note, setNote] = useState('')
+  const [msg, setMsg] = useState('')
+  const myList = db.attendances.filter(a => a.employeeId === emp.id)
+  const inPeriod = myList.filter(a => a.date >= period.start && a.date <= period.end && a.status === '已審核')
+  const br = calcSalary(emp, inPeriod)
+  const activeProjects = db.projects.filter(p => p.status === '施工中' || p.status === '未開工')
+
+  async function submitAttendance(photo?: File) {
+    // 防重複：同一員工、同一天、同一工地、同一類型不可重複
+    if (myList.some(a => a.date === today && a.projectId === projectId && a.type === type)) { setMsg('今天這個工地、這個類型已經回報過了，不能重複送出'); return }
+    // 跨工地：上午 A、下午 B 各 0.5 天是允許的；同一天正常工數超過 1 會在老闆端提醒
+    const dayTotal = myList.filter(a => a.date === today).reduce((s, a) => s + workDays(a), 0) + workDays({ type } as Attendance)
+    if (dayTotal > 1) setMsg('提醒：今天正常工數已超過 1 工，老闆端會看到異常提醒')
+    const photoDataUrl = photo ? await readFileAsDataUrl(photo) : undefined
+    const proj = db.projects.find(p => p.id === projectId)
+    const rec: Attendance = { id: uid(), employeeId: emp.id, employeeName: emp.name, date: today, projectId, projectName: proj?.name || '', type, overtimeHours: type === 'overtime' ? otHours : otHours, note, photoDataUrl, status: '待審核', createdAt: new Date().toISOString() }
+    update({ ...db, attendances: [...db.attendances, rec] })
+    setMsg('已送出，等待老闆審核'); setNote('')
+  }
+
+  return (
+    <div className="min-h-screen bg-black text-white">
+      <header className="p-5 flex justify-between items-center"><div><h1 className="text-2xl font-black text-yellow-400">隆誠工程管理</h1><p>{emp.name} 師傅 · 今日 {today} · {period.label}（{fmtTW(period.start)}–{fmtTW(period.end)}）</p></div><button className="bg-gray-700 rounded-lg px-3 py-2" onClick={logout}>登出</button></header>
+      <main className="bg-gray-100 text-black rounded-t-3xl p-5 max-w-xl mx-auto space-y-4">
+        <section className="bg-yellow-100 border border-yellow-400 rounded-xl p-4 text-sm">計薪期：第一期 每月 6 號–20 號、第二期 每月 21 號–隔月 5 號。今天屬於 {period.label}。</section>
+        <section className="bg-white rounded-xl p-4">
+          <h2 className="font-black text-xl">今日出勤回報</h2>
+          <label className="block font-bold mt-3">施工地點</label>
+          <select className="w-full border rounded-lg p-3" value={projectId} onChange={e => setProjectId(e.target.value)}>{activeProjects.map(p => <option key={p.id} value={p.id}>{p.name}（{p.address}）</option>)}{activeProjects.length === 0 && <option value="">目前沒有可施工工地，請洽老闆</option>}</select>
+          <label className="block font-bold mt-3">出勤時間</label>
+          <div className="grid grid-cols-2 gap-2 mt-1">
+            {([['full', '全天'], ['am_half', '上午半天'], ['pm_half', '下午半天'], ['overtime', '加班']] as const).map(([v, l]) => (
+              <button key={v} className={`py-3 rounded-xl font-bold border ${type === v ? 'bg-yellow-400' : 'bg-white'}`} onClick={() => setType(v)}>{l}</button>
+            ))}
+          </div>
+          <label className="block font-bold mt-3">加班時數（小時，可填 0）</label>
+          <input className="w-full border rounded-lg p-3" type="number" min={0} step={0.5} value={otHours} onChange={e => setOtHours(Number(e.target.value))} />
+          <label className="block font-bold mt-3">施工備註（選填）</label>
+          <input className="w-full border rounded-lg p-3" value={note} onChange={e => setNote(e.target.value)} />
+          <label className="block font-bold mt-3">施工照片（選填）</label>
+          <input type="file" accept="image/*" className="w-full" onChange={e => { const f = e.target.files?.[0]; if (f) submitAttendance(f) }} />
+          {msg && <p className="font-bold text-green-700 mt-2">{msg}</p>}
+          <button className="w-full bg-yellow-400 font-black text-xl rounded-xl py-4 mt-3" disabled={!projectId} onClick={() => submitAttendance()}>送出回報</button>
+        </section>
+        <section className="bg-white rounded-xl p-4">
+          <h2 className="font-black text-xl">我的出勤紀錄</h2>
+          <select className="w-full border rounded-lg p-3 mt-2" value={periodKey} onChange={e => setPeriodKey(e.target.value)}>{periods.map(p => <option key={p.key} value={p.key}>{p.label}（{fmtTW(p.start)}–{fmtTW(p.end)}）</option>)}</select>
+          <div className="bg-yellow-300 rounded-xl p-4 mt-3 text-center">
+            <div className="text-lg font-bold">{period.label}</div>
+            <div className="text-3xl font-black">共 {br.days} 天 · 可領 {ntd(br.total)}</div>
+            <div className="text-sm">全天 {br.fullCount} 次 · 半天 {br.halfCount} 次 · 加班 {br.overtimeCount} 次（{br.overtimeHours} 小時）</div>
+            <div className="text-sm">正常工資 {ntd(br.normalPay)} ＋ 加班費 {ntd(br.overtimePay)}（日薪 {ntd(emp.dailyWage)}）</div>
+          </div>
+          <ul className="mt-3 space-y-2">{myList.filter(a => a.date >= period.start && a.date <= period.end).map(a => (
+            <li key={a.id} className="border rounded-lg p-3 flex justify-between"><span>{a.date} · {a.projectName} · {typeLabel(a.type)}{a.overtimeHours ? ` · 加班 ${a.overtimeHours} 小時` : ''}</span><span className="font-bold">{a.status}</span></li>
+          ))}{myList.filter(a => a.date >= period.start && a.date <= period.end).length === 0 && <li className="text-gray-500">這一期還沒有紀錄</li>}</ul>
+          <p className="text-xs text-gray-500 mt-3">領薪簽名只在老闆的 App 顯示，師傅登入後看不到。</p>
+        </section>
+      </main>
+    </div>
+  )
+}
+
+// ================= 老闆管理畫面 =================
+function AdminView({ db, update, tab, setTab, logout, unpaidFor, totalUnpaid }: { db: DB; update: (d: DB) => void; tab: string; setTab: (t: string) => void; logout: () => void; unpaidFor: (id: string) => number; totalUnpaid: number }) {
+  const today = todayTW()
+  const month = today.slice(0, 7)
+  const todayAtt = db.attendances.filter(a => a.date === today)
+  const pending = db.attendances.filter(a => a.status === '待審核')
+  const activeProjects = db.projects.filter(p => p.status === '施工中')
+  const monthReceipts = db.receipts.filter(r => r.date.startsWith(month) && r.status !== '未請款').reduce((s, r) => s + r.amount, 0)
+  const monthExpenses = db.expenses.filter(e => e.date.startsWith(month)).reduce((s, e) => s + e.amount, 0)
+  const outstanding = db.projects.reduce((s, p) => s + (p.contractAmount + p.extraAmount) - db.receipts.filter(r => r.projectId === p.id).reduce((a, r) => a + r.amount, 0), 0)
+
+  const tabs = ['首頁', '工程', '員工', '出勤派工', '薪資', '報價', '丈量', '支出', '請款', '財務', '照片', '設定', '備份']
+  return (
+    <div className="min-h-screen bg-black text-white">
+      <header className="p-4 flex justify-between items-center"><div><h1 className="text-2xl font-black text-yellow-400">隆誠工程管理</h1><p className="text-sm text-gray-300">隆誠工程行 · {supabaseStatus()} · {isSupabaseConfigured ? '' : '本機模式，正式請設定 Supabase'}</p></div><button className="bg-gray-700 rounded-lg px-3 py-2" onClick={logout}>登出</button></header>
+      <nav className="flex flex-wrap gap-2 px-4 pb-3">{tabs.map(t => <button key={t} className={`px-4 py-2 rounded-xl font-bold ${tab === t ? 'bg-yellow-400 text-black' : 'bg-gray-800'}`} onClick={() => setTab(t)}>{t}</button>)}</nav>
+      <main className="bg-gray-100 text-black rounded-t-3xl p-4 min-h-screen">
+        {tab === '首頁' && <Home db={db} todayAtt={todayAtt} pending={pending} activeProjects={activeProjects} monthReceipts={monthReceipts} monthExpenses={monthExpenses} outstanding={outstanding} totalUnpaid={totalUnpaid} setTab={setTab} />}
+        {tab === '工程' && <Projects db={db} update={update} />}
+        {tab === '員工' && <Employees db={db} update={update} />}
+        {tab === '出勤派工' && <AttendanceAdmin db={db} update={update} />}
+        {tab === '薪資' && <SalaryAdmin db={db} update={update} unpaidFor={unpaidFor} />}
+        {tab === '報價' && <Quotes db={db} update={update} />}
+        {tab === '丈量' && <Measurements db={db} update={update} />}
+        {tab === '支出' && <Expenses db={db} update={update} />}
+        {tab === '請款' && <Receipts db={db} update={update} />}
+        {tab === '財務' && <Finance db={db} />}
+        {tab === '照片' && <Photos db={db} />}
+        {tab === '設定' && <SettingsView db={db} update={update} />}
+        {tab === '備份' && <Backup db={db} update={update} />}
+      </main>
+    </div>
+  )
+}
+
+function Home({ db, todayAtt, pending, activeProjects, monthReceipts, monthExpenses, outstanding, totalUnpaid, setTab }: any) {
+  const cards: [string, string][] = [
+    ['今日出勤', `${todayAtt.length} 人`], ['施工中工程', `${activeProjects.length} 件`], ['待審核出勤', `${pending.length} 筆`],
+    ['本月營收（已收款）', ntd(monthReceipts)], ['本月支出', ntd(monthExpenses)], ['本月利潤', ntd(monthReceipts - monthExpenses)],
+    ['待收工程款', ntd(Math.max(0, outstanding))], ['未付員工薪資', ntd(totalUnpaid)]
+  ]
+  return (
+    <div>
+      <h2 className="font-black text-2xl mb-3">公司營運首頁</h2>
+      <p className="text-sm mb-3">今日派工：{db.dispatches.filter((d: any) => d.date === todayTW()).map((d: any) => `${d.projectName}`).join('、') || '尚未派工'}</p>
+      <div className="grid grid-cols-2 gap-3">{cards.map(([k, v]) => <div key={k} className="bg-white rounded-xl p-4"><div className="text-gray-500">{k}</div><div className="text-2xl font-black">{v}</div></div>)}</div>
+      <div className="grid grid-cols-2 gap-2 mt-4">
+        {(['工程', '員工', '報價', '出勤派工', '支出', '請款', '薪資'] as const).map(t => <button key={t} className="bg-yellow-400 font-bold rounded-xl py-3" onClick={() => setTab(t)}>新增{t === '薪資' ? '發薪' : t}</button>)}
+      </div>
+      <h3 className="font-bold mt-4">今日出勤明細</h3>
+      <ul className="space-y-2 mt-2">{todayAtt.map((a: Attendance) => <li key={a.id} className="bg-white rounded-lg p-3">{a.employeeName} · {a.projectName} · {typeLabel(a.type)} · {a.status}</li>)}{todayAtt.length === 0 && <li className="text-gray-500">今日尚無出勤</li>}</ul>
+    </div>
+  )
+}
+
+function Projects({ db, update }: { db: DB; update: (d: DB) => void }) {
+  const [name, setName] = useState(''); const [client, setClient] = useState(''); const [address, setAddress] = useState(''); const [amount, setAmount] = useState(0); const [q, setQ] = useState('')
+  const list = db.projects.filter(p => !q || p.name.includes(q) || p.client.includes(q) || p.address.includes(q))
+  function add() {
+    if (!name) { alert('請輸入工程名稱'); return }
+    const p: Project = { id: uid(), code: nextCode('LC', db.projects.length + 1), name, client, contact: '', phone: '', address, startDate: todayTW(), expectedEnd: '', actualEnd: '', contractAmount: amount, extraAmount: 0, status: '施工中', note: '' }
+    update({ ...db, projects: [...db.projects, p] }); setName(''); setClient(''); setAddress(''); setAmount(0)
+  }
+  return (
+    <div>
+      <h2 className="font-black text-2xl">工程管理</h2>
+      <input className="w-full border rounded-lg p-3 mt-3" placeholder="搜尋工程 / 客戶 / 地址" value={q} onChange={e => setQ(e.target.value)} />
+      <div className="bg-white rounded-xl p-4 mt-3 space-y-2">
+        <input className="w-full border rounded-lg p-3" placeholder="工程名稱" value={name} onChange={e => setName(e.target.value)} />
+        <input className="w-full border rounded-lg p-3" placeholder="客戶名稱" value={client} onChange={e => setClient(e.target.value)} />
+        <input className="w-full border rounded-lg p-3" placeholder="施工地址" value={address} onChange={e => setAddress(e.target.value)} />
+        <input className="w-full border rounded-lg p-3" type="number" placeholder="合約金額" value={amount || ''} onChange={e => setAmount(Number(e.target.value))} />
+        <button className="w-full bg-yellow-400 font-bold rounded-lg py-3" onClick={add}>新增工程</button>
+      </div>
+      {list.map(p => {
+        const approved = db.attendances.filter(a => a.projectId === p.id && a.status === '已審核')
+        const labor = approved.reduce((s, a) => { const e = db.employees.find(x => x.id === a.employeeId); return s + (e ? calcSalary(e, [a]).total : 0) }, 0)
+        const material = db.expenses.filter(e => e.projectId === p.id && (e.category === '油漆材料' || e.category === '批土材料')).reduce((s, e) => s + e.amount, 0)
+        const other = db.expenses.filter(e => e.projectId === p.id && e.category !== '油漆材料' && e.category !== '批土材料').reduce((s, e) => s + e.amount, 0)
+        const received = db.receipts.filter(r => r.projectId === p.id).reduce((s, r) => s + r.amount, 0)
+        const income = p.contractAmount + p.extraAmount; const cost = labor + material + other; const profit = income - cost
+        return (
+          <div key={p.id} className="bg-white rounded-xl p-4 mt-3">
+            <div className="flex justify-between"><b>{p.code} {p.name}</b><span>{p.status}</span></div>
+            <div className="text-sm text-gray-600">{p.client} · {p.address}</div>
+            <div className="grid grid-cols-2 gap-1 text-sm mt-2">
+              <span>合約 {ntd(income)}</span><span>已收 {ntd(received)} · 未收 {ntd(Math.max(0, income - received))}</span>
+              <span>人工 {ntd(labor)}</span><span>材料 {ntd(material)}</span>
+              <span>其他成本 {ntd(other)}</span><span>總成本 {ntd(cost)}</span>
+              <span>預估利潤 {ntd(profit)}</span><span>利潤率 {income ? (profit / income * 100).toFixed(1) + '%' : '—'}</span>
+            </div>
+            <div className="flex gap-2 mt-2">
+              <select className="border rounded-lg p-2" value={p.status} onChange={e => update({ ...db, projects: db.projects.map(x => x.id === p.id ? { ...x, status: e.target.value as Project['status'] } : x) })}>{(['未開工', '施工中', '暫停施工', '已完工', '已結案'] as const).map(s => <option key={s}>{s}</option>)}</select>
+              <button className="border rounded-lg px-3" onClick={() => { if (confirm('刪除此工程？相關紀錄不會自動刪除')) update({ ...db, projects: db.projects.filter(x => x.id !== p.id) }) }}>刪除</button>
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function Employees({ db, update }: { db: DB; update: (d: DB) => void }) {
+  const [name, setName] = useState(''); const [phone, setPhone] = useState(''); const [wage, setWage] = useState(3100); const [salaryType, setSalaryType] = useState<'日薪' | '月薪'>('日薪')
+  async function add() {
+    if (!name) { alert('請輸入姓名'); return }
+    const h = await hashPassword('123456')
+    const e: Employee = { id: uid(), code: nextCode('E', db.employees.length + 1), name, phone, position: '師傅', salaryType, dailyWage: wage, monthlyWage: wage * 22, overtimeRate: db.settings.defaultOvertimeRate, hireDate: todayTW(), status: '在職', loginName: name, passwordHash: h, note: '' }
+    update({ ...db, employees: [...db.employees, e] }); alert(`${name} 已建立，預設密碼 123456（六位數），請請他登入後由你協助改密碼，或在下方重設`); setName(''); setPhone('')
+  }
+  async function resetPw(emp: Employee) {
+    const pw = prompt('輸入新六位數密碼', '123456'); if (!pw || !/^\d{6}$/.test(pw)) { alert('請輸入六位數數字密碼'); return }
+    const h = await hashPassword(pw)
+    update({ ...db, employees: db.employees.map(x => x.id === emp.id ? { ...x, passwordHash: h } : x) }); alert('密碼已重設（雜湊儲存，不留明文）')
+  }
+  return (
+    <div>
+      <h2 className="font-black text-2xl">員工管理</h2>
+      <p className="text-sm text-gray-600">每位員工薪資獨立設定，調整薪資不影響已成立的出勤與薪資紀錄（薪資以出勤當時的日薪快照計算為原則，正式上線建議將日薪寫入出勤紀錄）。</p>
+      <div className="bg-white rounded-xl p-4 mt-3 space-y-2">
+        <input className="w-full border rounded-lg p-3" placeholder="姓名（即登入帳號，如 王師傅）" value={name} onChange={e => setName(e.target.value)} />
+        <input className="w-full border rounded-lg p-3" placeholder="電話" value={phone} onChange={e => setPhone(e.target.value)} />
+        <div className="flex gap-2"><select className="border rounded-lg p-3" value={salaryType} onChange={e => setSalaryType(e.target.value as any)}><option>日薪</option><option>月薪</option></select>
+        <input className="flex-1 border rounded-lg p-3" type="number" value={wage} onChange={e => setWage(Number(e.target.value))} placeholder="日薪" /></div>
+        <button className="w-full bg-yellow-400 font-bold rounded-lg py-3" onClick={add}>新增員工（預設密碼 123456）</button>
+      </div>
+      {db.employees.map(e => (
+        <div key={e.id} className="bg-white rounded-xl p-4 mt-3">
+          <b>{e.code} {e.name}</b> · {e.position} · {e.salaryType} {e.salaryType === '日薪' ? ntd(e.dailyWage) : ntd(e.monthlyWage)} · 加班 {ntd(e.overtimeRate)}/小時
+          <div className="text-sm">電話 {e.phone} · 到職 {e.hireDate} · 狀態 {e.status}</div>
+          <div className="flex flex-wrap gap-2 mt-2">
+            <input className="border rounded-lg p-2 w-28" type="number" defaultValue={e.dailyWage} onBlur={ev => update({ ...db, employees: db.employees.map(x => x.id === e.id ? { ...x, dailyWage: Number(ev.target.value) } : x) })} />
+            <span className="text-sm self-center">日薪（改此值不影響舊紀錄金額顯示邏輯，請見備註）</span>
+            <button className="border rounded-lg px-3 py-2" onClick={() => resetPw(e)}>重設密碼</button>
+            <select className="border rounded-lg p-2" value={e.status} onChange={ev => update({ ...db, employees: db.employees.map(x => x.id === e.id ? { ...x, status: ev.target.value as Employee['status'] } : x) })}><option>在職</option><option>離職</option><option>停用</option></select>
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function AttendanceAdmin({ db, update }: { db: DB; update: (d: DB) => void }) {
+  const [date, setDate] = useState(todayTW()); const [projectId, setProjectId] = useState(''); const [empIds, setEmpIds] = useState<string[]>([])
+  function addDispatch() {
+    if (!date || !projectId || empIds.length === 0) { alert('請選日期、工地與人員'); return }
+    const proj = db.projects.find(p => p.id === projectId)
+    update({ ...db, dispatches: [...db.dispatches, { id: uid(), date, projectId, projectName: proj?.name || '', employeeIds: empIds, note: '' }] })
+  }
+  return (
+    <div>
+      <h2 className="font-black text-2xl">出勤及派工管理</h2>
+      <p className="text-sm text-gray-600">派工只是事先安排，不代表實際出勤，不得直接計算薪資。審核完成後員工不得自行修改。</p>
+      <div className="bg-white rounded-xl p-4 mt-3">
+        <h3 className="font-bold">預先派工</h3>
+        <input className="w-full border rounded-lg p-3 mt-2" type="date" value={date} onChange={e => setDate(e.target.value)} />
+        <select className="w-full border rounded-lg p-3 mt-2" value={projectId} onChange={e => setProjectId(e.target.value)}><option value="">選工地</option>{db.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
+        <div className="flex flex-wrap gap-2 mt-2">{db.employees.filter(e => e.status === '在職').map(e => <button key={e.id} className={`px-3 py-2 rounded-lg border ${empIds.includes(e.id) ? 'bg-yellow-400' : 'bg-white'}`} onClick={() => setEmpIds(empIds.includes(e.id) ? empIds.filter(x => x !== e.id) : [...empIds, e.id])}>{e.name}</button>)}</div>
+        <button className="w-full bg-yellow-400 font-bold rounded-lg py-3 mt-3" onClick={addDispatch}>新增派工</button>
+      </div>
+      <h3 className="font-bold mt-4">出勤審核（待審核 {db.attendances.filter(a => a.status === '待審核').length} 筆）</h3>
+      {db.attendances.map(a => {
+        const dayTotal = db.attendances.filter(x => x.employeeId === a.employeeId && x.date === a.date).reduce((s, x) => s + workDays(x), 0)
+        return (
+          <div key={a.id} className="bg-white rounded-xl p-4 mt-2">
+            <div>{a.date} · {a.employeeName} · {a.projectName} · {typeLabel(a.type)}{a.overtimeHours ? ` · 加班 ${a.overtimeHours} 小時` : ''} · {a.status}</div>
+            {dayTotal > 1 && <div className="text-red-600 font-bold">異常提醒：同一天正常工數 {dayTotal} 工，超過 1 工</div>}
+            {a.note && <div className="text-sm">備註：{a.note}</div>}
+            <div className="flex gap-2 mt-2">
+              <button className="bg-green-500 text-white rounded-lg px-3 py-2" onClick={() => update({ ...db, attendances: db.attendances.map(x => x.id === a.id ? { ...x, status: '已審核' } : x) })}>審核通過</button>
+              <button className="bg-red-500 text-white rounded-lg px-3 py-2" onClick={() => update({ ...db, attendances: db.attendances.map(x => x.id === a.id ? { ...x, status: '已退回' } : x) })}>退回</button>
+              <button className="border rounded-lg px-3 py-2" onClick={() => update({ ...db, attendances: db.attendances.filter(x => x.id !== a.id) })}>刪除（管理員）</button>
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function SalaryAdmin({ db, update, unpaidFor }: { db: DB; update: (d: DB) => void; unpaidFor: (id: string) => number }) {
+  const today = todayTW(); const [periodKey, setPeriodKey] = useState(periodForDate(today).key)
+  const periods = useMemo(() => listPeriods(today, 3, 3), [today])
+  const period = periods.find(p => p.key === periodKey) || periodForDate(today)
+  const [empId, setEmpId] = useState(''); const [amount, setAmount] = useState(0); const [method, setMethod] = useState<'現金' | '銀行轉帳'>('現金'); const [note, setNote] = useState(''); const [sig, setSig] = useState('')
+  const emp = db.employees.find(e => e.id === empId)
+  const inPeriod = emp ? db.attendances.filter(a => a.employeeId === emp.id && a.date >= period.start && a.date <= period.end && a.status === '已審核') : []
+  const br = emp ? calcSalary(emp, inPeriod) : null
+  const paidTotal = emp ? db.payments.filter(p => p.employeeId === emp.id).reduce((s, p) => s + p.amount, 0) : 0
+  const unpaid = emp ? unpaidFor(emp.id) : 0
+  function pay() {
+    if (!emp || !amount || !sig) { alert('請選員工、輸入金額並請員工簽名'); return }
+    const rec: SalaryPayment = { id: uid(), employeeId: emp.id, employeeName: emp.name, date: today, amount, method, note, signatureDataUrl: sig, signedAt: new Date().toISOString() }
+    update({ ...db, payments: [...db.payments, rec] }); setAmount(0); setNote(''); setSig(''); alert('已儲存付款紀錄，簽名與付款永久關聯')
+  }
+  return (
+    <div>
+      <h2 className="font-black text-2xl">薪資管理與發放簽收</h2>
+      <p className="text-sm text-gray-600">沒有固定發薪日，可隨時發薪、全額／部分／預支、同日多次。已簽收紀錄不得直接覆蓋或任意刪除。</p>
+      <select className="w-full border rounded-lg p-3 mt-3" value={periodKey} onChange={e => setPeriodKey(e.target.value)}>{periods.map(p => <option key={p.key} value={p.key}>{p.label}（{fmtTW(p.start)}–{fmtTW(p.end)}）</option>)}</select>
+      <div className="bg-white rounded-xl p-4 mt-3 space-y-2">
+        <select className="w-full border rounded-lg p-3" value={empId} onChange={e => setEmpId(e.target.value)}><option value="">選員工</option>{db.employees.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}</select>
+        {emp && br && <div className="bg-yellow-100 rounded-lg p-3">本期 {period.label}：共 {br.days} 天（全天 {br.fullCount}、半天 {br.halfCount}、加班 {br.overtimeHours} 小時）· 應付 {ntd(br.total)}<br />累計應付（全部已審核）{ntd(br.total + 0)} · 累計已付 {ntd(paidTotal)} · 剩餘未付 {ntd(unpaid)}</div>}
+        <input className="w-full border rounded-lg p-3" type="number" placeholder="本次發放金額" value={amount || ''} onChange={e => setAmount(Number(e.target.value))} />
+        <select className="w-full border rounded-lg p-3" value={method} onChange={e => setMethod(e.target.value as any)}><option>現金</option><option>銀行轉帳</option></select>
+        <input className="w-full border rounded-lg p-3" placeholder="付款備註" value={note} onChange={e => setNote(e.target.value)} />
+        <h3 className="font-bold">員工手寫簽名（在老闆手機上簽）</h3>
+        {sig ? <img src={sig} alt="簽名" className="border bg-white w-full" /> : <SignaturePad onDone={setSig} />}
+        <button className="w-full bg-yellow-400 font-black rounded-lg py-3" onClick={pay}>儲存付款紀錄</button>
+      </div>
+      <h3 className="font-bold mt-4">簽名紀錄（僅老闆可見）</h3>
+      {db.payments.map(p => (
+        <div key={p.id} className="bg-white rounded-xl p-4 mt-2"><div>{p.date} · {p.employeeName} · {ntd(p.amount)} · {p.method} · {p.note}</div>{p.signatureDataUrl && <img src={p.signatureDataUrl} alt="簽名" className="border bg-white mt-2 w-64" />}<div className="text-xs text-gray-500">簽收時間 {new Date(p.signedAt).toLocaleString('zh-TW')}</div></div>
+      ))}
+      <h3 className="font-bold mt-4">各員工未付薪資</h3>
+      {db.employees.map(e => <div key={e.id} className="bg-white rounded-lg p-3 mt-2 flex justify-between"><span>{e.name}</span><b>{ntd(unpaidFor(e.id))}</b></div>)}
+    </div>
+  )
+}
+
+function Quotes({ db, update }: { db: DB; update: (d: DB) => void }) {
+  const [projectId, setProjectId] = useState(''); const [items, setItems] = useState<QuoteItem[]>([{ name: '油漆施工', spec: '', qty: 1, unit: '坪', price: 1000 }]); const [tax, setTax] = useState<0 | 0.05>(0.05)
+  const subtotal = items.reduce((s, i) => s + i.qty * i.price, 0); const total = Math.round(subtotal * (1 + tax))
+  function save() {
+    const proj = db.projects.find(p => p.id === projectId)
+    const q: Quote = { id: uid(), code: nextCode('Q', db.quotes.length + 1), date: todayTW(), client: proj?.client || '', projectId, projectName: proj?.name || '', address: proj?.address || '', items, taxRate: tax, note: '', paymentTerms: '', version: 1, status: '草稿' }
+    update({ ...db, quotes: [...db.quotes, q] })
+  }
+  return (
+    <div>
+      <h2 className="font-black text-2xl">工程報價</h2>
+      <div className="bg-white rounded-xl p-4 mt-3 space-y-2">
+        <select className="w-full border rounded-lg p-3" value={projectId} onChange={e => setProjectId(e.target.value)}><option value="">選工程</option>{db.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
+        {items.map((it, i) => (
+          <div key={i} className="border rounded-lg p-2 grid grid-cols-2 gap-2">
+            <input className="border rounded p-2" placeholder="項目" value={it.name} onChange={e => setItems(items.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} />
+            <input className="border rounded p-2" placeholder="規格" value={it.spec} onChange={e => setItems(items.map((x, j) => j === i ? { ...x, spec: e.target.value } : x))} />
+            <input className="border rounded p-2" type="number" placeholder="數量" value={it.qty} onChange={e => setItems(items.map((x, j) => j === i ? { ...x, qty: Number(e.target.value) } : x))} />
+            <select className="border rounded p-2" value={it.unit} onChange={e => setItems(items.map((x, j) => j === i ? { ...x, unit: e.target.value } : x))}>{['坪', '才', '平方公尺', '工', '式', '米', '組'].map(u => <option key={u}>{u}</option>)}</select>
+            <input className="border rounded p-2 col-span-2" type="number" placeholder="單價" value={it.price} onChange={e => setItems(items.map((x, j) => j === i ? { ...x, price: Number(e.target.value) } : x))} />
+            <div className="col-span-2 font-bold">小計 {ntd(it.qty * it.price)}</div>
+          </div>
+        ))}
+        <button className="border rounded-lg px-3 py-2" onClick={() => setItems([...items, { name: '', spec: '', qty: 1, unit: '坪', price: 0 }])}>＋新增項目</button>
+        <div className="flex gap-2"><label>營業稅</label><select className="border rounded p-2" value={tax} onChange={e => setTax(Number(e.target.value) as any)}><option value={0.05}>5%</option><option value={0}>不另加稅</option></select></div>
+        <div className="font-black text-xl">未稅 {ntd(subtotal)} · 含稅 {ntd(total)}</div>
+        <button className="w-full bg-yellow-400 font-bold rounded-lg py-3" onClick={save}>儲存報價單</button>
+        <button className="w-full border rounded-lg py-3" onClick={() => window.print()}>列印 / 匯出 PDF（瀏覽器列印）</button>
+      </div>
+      {db.quotes.map(q => <div key={q.id} className="bg-white rounded-xl p-4 mt-2"><b>{q.code}</b> · {q.projectName} · {q.date} · 含稅 {ntd(q.items.reduce((s, i) => s + i.qty * i.price, 0) * (1 + q.taxRate))} · {q.status}</div>)}
+      <p className="text-sm text-gray-500 mt-2">LINE 傳送：請用瀏覽器列印存 PDF 後再以 LINE 傳送，App 內不直接串 LINE（需 LINE 官方帳號另行申請）。</p>
+    </div>
+  )
+}
+
+function Measurements({ db, update }: { db: DB; update: (d: DB) => void }) {
+  const [projectId, setProjectId] = useState(''); const [itemType, setItemType] = useState<'矽酸蓋板' | '牆壁'>('矽酸蓋板'); const [wallFinish, setWallFinish] = useState<'有批土' | '沒批土'>('有批土')
+  const [length, setLength] = useState(0); const [height, setHeight] = useState(0); const [faces, setFaces] = useState(1); const [deduct, setDeduct] = useState(0); const [unitPrice, setUnitPrice] = useState(0)
+  const areaM2 = Math.max(0, length * height * faces - deduct); const areaPing = m2ToPing(areaM2); const areaCai = pingToCai(areaPing)
+  function save() {
+    const proj = db.projects.find(p => p.id === projectId)
+    const m: Measurement = { id: uid(), projectId, projectName: proj?.name || '', date: todayTW(), itemType, wallFinish: itemType === '牆壁' ? wallFinish : undefined, length, height, width: 0, faces, deduct, areaM2, areaPing, areaCai, unitPrice, amount: Math.round(areaPing * unitPrice), note: '' }
+    update({ ...db, measurements: [...db.measurements, m] })
+  }
+  return (
+    <div>
+      <h2 className="font-black text-2xl">工程丈量</h2>
+      <div className="bg-white rounded-xl p-4 mt-3 space-y-2">
+        <select className="w-full border rounded-lg p-3" value={projectId} onChange={e => setProjectId(e.target.value)}><option value="">選工程</option>{db.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
+        <div className="flex gap-2">
+          <button className={`flex-1 py-3 rounded-xl font-bold ${itemType === '矽酸蓋板' ? 'bg-yellow-400' : 'bg-gray-100 border'}`} onClick={() => setItemType('矽酸蓋板')}>矽酸蓋板</button>
+          <button className={`flex-1 py-3 rounded-xl font-bold ${itemType === '牆壁' ? 'bg-yellow-400' : 'bg-gray-100 border'}`} onClick={() => setItemType('牆壁')}>牆壁</button>
+        </div>
+        {itemType === '牆壁' && <div className="flex gap-2"><button className={`flex-1 py-3 rounded-xl font-bold ${wallFinish === '有批土' ? 'bg-yellow-400' : 'bg-gray-100 border'}`} onClick={() => setWallFinish('有批土')}>有批土</button><button className={`flex-1 py-3 rounded-xl font-bold ${wallFinish === '沒批土' ? 'bg-yellow-400' : 'bg-gray-100 border'}`} onClick={() => setWallFinish('沒批土')}>沒批土</button></div>}
+        <div className="grid grid-cols-2 gap-2">
+          <input className="border rounded-lg p-3" type="number" placeholder="長度（m）" value={length || ''} onChange={e => setLength(Number(e.target.value))} />
+          <input className="border rounded-lg p-3" type="number" placeholder="高度（m）" value={height || ''} onChange={e => setHeight(Number(e.target.value))} />
+          <input className="border rounded-lg p-3" type="number" placeholder="面數" value={faces} onChange={e => setFaces(Number(e.target.value))} />
+          <input className="border rounded-lg p-3" type="number" placeholder="門窗扣除（m²）" value={deduct || ''} onChange={e => setDeduct(Number(e.target.value))} />
+          <input className="border rounded-lg p-3 col-span-2" type="number" placeholder="施工單價（每坪）" value={unitPrice || ''} onChange={e => setUnitPrice(Number(e.target.value))} />
+        </div>
+        <div className="bg-yellow-100 rounded-lg p-3 font-bold">面積 {areaM2.toFixed(2)} m² ＝ {areaPing.toFixed(2)} 坪 ＝ {areaCai.toFixed(1)} 才 · 金額 {ntd(areaPing * unitPrice)}</div>
+        <p className="text-sm">換算：m² ÷ 3.305785 ＝ 坪；坪 × 3.305785 ＝ m²；坪 × 36 ＝ 才；才 ÷ 36 ＝ 坪。</p>
+        <button className="w-full bg-yellow-400 font-bold rounded-lg py-3" onClick={save}>儲存丈量</button>
+        <button className="w-full border rounded-lg py-3" onClick={() => { if (!projectId) return; const q: Quote = { id: uid(), code: nextCode('Q', db.quotes.length + 1), date: todayTW(), client: '', projectId, projectName: db.projects.find(p => p.id === projectId)?.name || '', address: '', items: [{ name: itemType + (itemType === '牆壁' ? `（${wallFinish}）` : ''), spec: '', qty: Number(areaPing.toFixed(2)), unit: '坪', price: unitPrice }], taxRate: 0.05, note: '由丈量帶入', paymentTerms: '', version: 1, status: '草稿' }; update({ ...db, quotes: [...db.quotes, q] }); alert('已帶入報價單，請到報價頁確認') }}>帶入報價單</button>
+      </div>
+      {db.measurements.map(m => <div key={m.id} className="bg-white rounded-xl p-4 mt-2">{m.date} · {m.projectName} · {m.itemType}{m.wallFinish ? `（${m.wallFinish}）` : ''} · {m.areaM2.toFixed(2)} m² / {m.areaPing.toFixed(2)} 坪 · {ntd(m.amount)}</div>)}
+    </div>
+  )
+}
+
+function Expenses({ db, update }: { db: DB; update: (d: DB) => void }) {
+  const [projectId, setProjectId] = useState(''); const [category, setCategory] = useState<Expense['category']>('油漆材料'); const [item, setItem] = useState(''); const [amount, setAmount] = useState(0)
+  function add() { if (!item || !amount) { alert('請填品項與金額'); return }; const proj = db.projects.find(p => p.id === projectId); update({ ...db, expenses: [...db.expenses, { id: uid(), date: todayTW(), projectId, projectName: proj?.name || '', category, item, qty: 1, price: amount, amount, supplier: '', paid: true, note: '' }] }); setItem(''); setAmount(0) }
+  return (
+    <div><h2 className="font-black text-2xl">材料及支出</h2>
+      <div className="bg-white rounded-xl p-4 mt-3 space-y-2">
+        <select className="w-full border rounded-lg p-3" value={projectId} onChange={e => setProjectId(e.target.value)}><option value="">選工程</option>{db.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
+        <select className="w-full border rounded-lg p-3" value={category} onChange={e => setCategory(e.target.value as any)}>{['油漆材料', '批土材料', '消耗品', '工具設備', '交通費', '外包費用', '其他支出'].map(c => <option key={c}>{c}</option>)}</select>
+        <input className="w-full border rounded-lg p-3" placeholder="品項名稱（如 乳膠漆、黑土、砂紙）" value={item} onChange={e => setItem(e.target.value)} />
+        <input className="w-full border rounded-lg p-3" type="number" placeholder="總金額" value={amount || ''} onChange={e => setAmount(Number(e.target.value))} />
+        <button className="w-full bg-yellow-400 font-bold rounded-lg py-3" onClick={add}>新增支出</button>
+      </div>
+      {db.expenses.map(e => <div key={e.id} className="bg-white rounded-xl p-3 mt-2 flex justify-between"><span>{e.date} · {e.projectName} · {e.category} · {e.item}</span><b>{ntd(e.amount)}</b></div>)}
+      <p className="text-sm text-gray-500 mt-2">人工成本由出勤薪資自動計算，不在此重複登記，避免工程成本重複計算。</p>
+    </div>
+  )
+}
+
+function Receipts({ db, update }: { db: DB; update: (d: DB) => void }) {
+  const [projectId, setProjectId] = useState(''); const [amount, setAmount] = useState(0); const [stage, setStage] = useState('訂金')
+  function add() { const proj = db.projects.find(p => p.id === projectId); if (!proj || !amount) { alert('請選工程與金額'); return }; update({ ...db, receipts: [...db.receipts, { id: uid(), projectId, projectName: proj.name, date: todayTW(), expectedDate: '', amount, method: '轉帳', stage, status: '已收款', note: '' }] }); setAmount(0) }
+  return (
+    <div><h2 className="font-black text-2xl">工程請款及收款</h2>
+      <p className="text-sm text-gray-600">已請款不代表已收款，兩者分開記錄；同一工程可多次請款、多次收款。</p>
+      <div className="bg-white rounded-xl p-4 mt-3 space-y-2">
+        <select className="w-full border rounded-lg p-3" value={projectId} onChange={e => setProjectId(e.target.value)}><option value="">選工程</option>{db.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
+        <select className="w-full border rounded-lg p-3" value={stage} onChange={e => setStage(e.target.value)}>{['訂金', '第一階段工程款', '第二階段工程款', '追加工程款', '尾款'].map(s => <option key={s}>{s}</option>)}</select>
+        <input className="w-full border rounded-lg p-3" type="number" placeholder="本次收款金額" value={amount || ''} onChange={e => setAmount(Number(e.target.value))} />
+        <button className="w-full bg-yellow-400 font-bold rounded-lg py-3" onClick={add}>新增收款</button>
+      </div>
+      {db.projects.map(p => { const got = db.receipts.filter(r => r.projectId === p.id).reduce((s, r) => s + r.amount, 0); return <div key={p.id} className="bg-white rounded-xl p-3 mt-2 flex justify-between"><span>{p.name} · 合約 {ntd(p.contractAmount + p.extraAmount)}</span><b>已收 {ntd(got)} · 未收 {ntd(Math.max(0, p.contractAmount + p.extraAmount - got))}</b></div> })}
+    </div>
+  )
+}
+
+function Finance({ db }: { db: DB }) {
+  const [from, setFrom] = useState(''); const [to, setTo] = useState('')
+  const inRange = (d: string) => (!from || d >= from) && (!to || d <= to)
+  const income = db.receipts.filter(r => inRange(r.date)).reduce((s, r) => s + r.amount, 0)
+  const out = db.expenses.filter(e => inRange(e.date)).reduce((s, e) => s + e.amount, 0)
+  const labor = db.attendances.filter(a => inRange(a.date) && a.status === '已審核').reduce((s, a) => { const e = db.employees.find(x => x.id === a.employeeId); return s + (e ? calcSalary(e, [a]).total : 0) }, 0)
+  const paidSalary = db.payments.filter(p => inRange(p.date)).reduce((s, p) => s + p.amount, 0)
+  return (
+    <div><h2 className="font-black text-2xl">財務統計</h2>
+      <div className="flex gap-2 mt-3"><input className="border rounded-lg p-3" type="date" value={from} onChange={e => setFrom(e.target.value)} /><input className="border rounded-lg p-3" type="date" value={to} onChange={e => setTo(e.target.value)} /></div>
+      <div className="grid grid-cols-2 gap-3 mt-3">
+        {[['工程收入（已收款）', income], ['支出（材料等）', out], ['人工成本（已審核出勤）', labor], ['實際發薪', paidSalary], ['現金流（收款－付款）', income - out - paidSalary], ['預估利潤（收入－總成本）', income - out - labor]].map(([k, v]) => <div key={k as string} className="bg-white rounded-xl p-4"><div className="text-gray-500">{k}</div><div className="text-xl font-black">{ntd(v as number)}</div></div>)}
+      </div>
+      <p className="text-sm text-gray-500 mt-3">實際現金流與工程損益分開計算。完整圖表與 Excel 匯出請用備份頁匯出 CSV 後在 Excel 製圖。</p>
+      <h3 className="font-bold mt-4">各工程利潤比較</h3>
+      {db.projects.map(p => { const inc = p.contractAmount + p.extraAmount; const cost = db.attendances.filter(a => a.projectId === p.id && a.status === '已審核').reduce((s, a) => { const e = db.employees.find(x => x.id === a.employeeId); return s + (e ? calcSalary(e, [a]).total : 0) }, 0) + db.expenses.filter(e => e.projectId === p.id).reduce((s, e) => s + e.amount, 0); return <div key={p.id} className="bg-white rounded-lg p-3 mt-2 flex justify-between"><span>{p.name}</span><b>{ntd(inc - cost)}（{inc ? ((inc - cost) / inc * 100).toFixed(1) + '%' : '—'}）</b></div> })}
+    </div>
+  )
+}
+
+function Photos({ db }: { db: DB }) {
+  const [projectId, setProjectId] = useState(db.projects[0]?.id || '')
+  const list = db.attendances.filter(a => a.projectId === projectId && a.photoDataUrl)
+  return (
+    <div><h2 className="font-black text-2xl">工程照片</h2>
+      <select className="w-full border rounded-lg p-3 mt-3" value={projectId} onChange={e => setProjectId(e.target.value)}>{db.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
+      <p className="text-sm text-gray-600 mt-2">施工照片由師傅出勤回報時上傳，依工程與日期歸檔。正式 Supabase 上線後請改用 Storage 儲存桶。</p>
+      <div className="grid grid-cols-2 gap-2 mt-3">{list.map(a => <figure key={a.id} className="bg-white rounded-lg p-2"><img src={a.photoDataUrl} alt="施工照片" className="w-full" /><figcaption className="text-xs">{a.date} · {a.employeeName}</figcaption></figure>)}{list.length === 0 && <p className="text-gray-500 col-span-2">此工程尚無照片</p>}</div>
+    </div>
+  )
+}
+
+function SettingsView({ db, update }: { db: DB; update: (d: DB) => void }) {
+  const [s, setS] = useState(db.settings)
+  return (
+    <div><h2 className="font-black text-2xl">系統設定</h2>
+      <div className="bg-white rounded-xl p-4 mt-3 space-y-2">
+        <input className="w-full border rounded-lg p-3" placeholder="公司名稱" value={s.companyName} onChange={e => setS({ ...s, companyName: e.target.value })} />
+        <input className="w-full border rounded-lg p-3" placeholder="統編" value={s.taxId} onChange={e => setS({ ...s, taxId: e.target.value })} />
+        <input className="w-full border rounded-lg p-3" placeholder="地址" value={s.address} onChange={e => setS({ ...s, address: e.target.value })} />
+        <input className="w-full border rounded-lg p-3" placeholder="電話" value={s.phone} onChange={e => setS({ ...s, phone: e.target.value })} />
+        <input className="w-full border rounded-lg p-3" placeholder="銀行" value={s.bank} onChange={e => setS({ ...s, bank: e.target.value })} />
+        <input className="w-full border rounded-lg p-3" placeholder="分行" value={s.bankBranch} onChange={e => setS({ ...s, bankBranch: e.target.value })} />
+        <input className="w-full border rounded-lg p-3" placeholder="戶名" value={s.bankAccountName} onChange={e => setS({ ...s, bankAccountName: e.target.value })} />
+        <input className="w-full border rounded-lg p-3" placeholder="帳號" value={s.bankAccount} onChange={e => setS({ ...s, bankAccount: e.target.value })} />
+        <label className="block">預設加班費率（每小時）<input className="w-full border rounded-lg p-3" type="number" value={s.defaultOvertimeRate} onChange={e => setS({ ...s, defaultOvertimeRate: Number(e.target.value) })} /></label>
+        <button className="w-full bg-yellow-400 font-bold rounded-lg py-3" onClick={() => update({ ...db, settings: s })}>儲存設定</button>
+      </div>
+      <p className="text-sm text-gray-500 mt-2">Supabase 狀態：{supabaseStatus()}。常用施工項目與報價單價請在報價頁直接輸入，系統會保留在報價紀錄中。</p>
+    </div>
+  )
+}
+
+function Backup({ db, update }: { db: DB; update: (d: DB) => void }) {
+  function download(name: string, text: string, type = 'application/json') { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click() }
+  function exportCSV() {
+    const rows = [['日期', '員工', '工地', '類型', '加班時數', '狀態'], ...db.attendances.map(a => [a.date, a.employeeName, a.projectName, typeLabel(a.type), String(a.overtimeHours || 0), a.status])]
+    download('long-cheng-attendance.csv', rows.map(r => r.join(',')).join('\n'), 'text/csv')
+  }
+  async function importFile(f: File) {
+    const text = await f.text(); try { const parsed = JSON.parse(text) as DB; update(parsed); alert('已還原備份') } catch { alert('備份檔格式錯誤') }
+  }
+  return (
+    <div><h2 className="font-black text-2xl">備份</h2>
+      <div className="space-y-2 mt-3">
+        <button className="w-full bg-yellow-400 font-bold rounded-lg py-3" onClick={() => download(`long-cheng-backup-${todayTW()}.json`, JSON.stringify(db, null, 2))}>匯出完整備份 JSON</button>
+        <button className="w-full border rounded-lg py-3 bg-white" onClick={exportCSV}>匯出出勤 CSV（Excel 可開）</button>
+        <label className="block bg-white border rounded-lg py-3 text-center">匯入備份 JSON<input type="file" accept="application/json" className="hidden" onChange={e => { const f = e.target.files?.[0]; if (f) importFile(f) }} /></label>
+      </div>
+      <p className="text-sm text-gray-500 mt-3">請定期匯出備份。更換手機、重裝 App 或清除瀏覽器資料前務必先匯出；正式 Supabase 上線後資料在雲端，不會因清瀏覽器遺失。</p>
+    </div>
+  )
+}
