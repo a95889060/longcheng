@@ -126,18 +126,23 @@ bank_account_name、bank_account、default_overtime_rate），id＝1 upsert。
 
 ## 六、已知缺口（未解決，需使用者確認或後端配合）
 
-1. **Edge Function CORS 只允許舊版網域**：staff-auth 與 staff-management 目前只允許來源
-   https://longcheng-app.a95889060.workers.dev，不符回 403。從本機（localhost）或
-   新部署網域呼叫會被擋，管理員登入 check 與師傅登入都會顯示「Edge Function 目前只允許
-   舊版網域呼叫」。需在 Supabase Dashboard 更新 Edge Function 的允許來源
-   （改後端程式並重新部署，不在本次程式範圍內，本次不部署）。
-2. **員工登入尚未開放**：staff-auth 的 `STAFF_LOGIN_ENABLED` 目前為 false，
-   `login` 回 503。程式已正確顯示「員工登入尚未開放」；開放需由老闆在 Supabase
-   Edge Function 環境變數改為 true。
-3. **員工端雲端資料讀取／寫入沒有端點**：師傅的 session token 不是 Supabase Auth JWT，
-   既有 RLS 不允許師傅直接讀寫業務表；staff-auth 也沒有「讀取自己出勤／薪資」的動作。
-   目前師傅登入成功後只能看到本機資料，出勤回報先存本機並提示。需新增 Edge Function
-   動作或 RLS 政策才能接通（待確認方案）。
+1. **Edge Function CORS 只允許舊版網域**（已解決，2026-12-11 17:22）：staff-auth
+   與 staff-management 已改為只允許兩個完整來源
+   https://longcheng-app.a95889060.workers.dev 與
+   https://longcheng-v2.pages.dev，不設 *，其他來源回 403。單次部署預覽子網域
+   （例如 24e25cf2.longcheng-v2.pages.dev）不在清單內，不能用來登入測試，
+   一律用主網址 https://longcheng-v2.pages.dev。
+2. **員工登入尚未開放**（已解決，2026-12-11）：`STAFF_LOGIN_ENABLED` 已設為 true，
+   師傅可用中文帳號＋六位數密碼登入；鎖定（錯 5 次鎖 15 分鐘）在伺服器端。
+3. **員工端雲端資料讀取／寫入沒有端點**（已解決，2026-12-11，見
+   supabase/functions/staff-auth/index.ts）：staff-auth 新增 `my_data`（自己的
+   員工資料＋施工中／未開工工地＋自己的出勤紀錄）與 `submit_attendance`（打卡寫入
+   雲端，狀態待審核），皆以 Bearer staff token 經 `staff_validate_session`
+   驗證，owner_id／employee_id 一律以 session 為準，不信任前端傳值；防重複
+   （同一天同一工地同一類型已有 pending／approved 回 409）；日薪／加班費以
+   employees 表當時費率快照寫入。師傅登入／恢復 session 後前端呼叫 `my_data`，
+   打卡改走 `submit_attendance`；老闆端「出勤派工」已有審核按鈕，資料上雲端後
+   即可看到待審核並審核通過。部署前須先確認資料庫備份狀態。
 4. **上午／下午半天無法區分**：既有 attendance 只有 work_days（0.5），沒有上下午欄位；
    0.5 天讀回時一律視為上午半天。如需區分，需另加欄位（資料庫變更，待確認）。
 5. **照片不上雲端**：既有 attendance、expenses 沒有照片欄位；出勤照片與支出收據照片

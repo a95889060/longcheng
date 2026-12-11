@@ -6,6 +6,7 @@ import { calcSalary, typeLabel, workDays, ntd, m2ToPing, pingToCai } from './lib
 import { supabase, supabaseStatus, isSupabaseConfigured } from './lib/supabase'
 import { adminLogin, adminLogout, staffLogin, staffLogout, fetchStaffLoginEnabled, restoreStaffSession, manageStaffAccount, StaffLoginNotEnabledError } from './lib/auth'
 import { loadRemoteDB, syncDbChanges, applyIdRemap, fetchProjectSummaries, fetchEmployeeSalarySummaries, type SyncResult } from './lib/remote'
+import { fetchStaffData, submitStaffAttendance } from './lib/staffData'
 
 const SESSION_KEY = 'long-cheng-session-v1'
 type Session = { role: 'admin' | 'employee'; name: string; employeeId?: string; userId?: string; token?: string } | null
@@ -53,6 +54,8 @@ export default function App() {
 
   // 第 3 階段：update() 同時寫本機快取與 Supabase（管理員）。
   // 雲端同步失敗不擋畫面，只顯示提醒，本機資料已先存好。
+  // 師傅端不走這裡：打卡與資料讀取改走 staff-auth 員工資料端點
+  // （見 loadStaffData / submitStaffAttendance），不再顯示「尚未接通」。
   const update = (next: DB) => {
     const prev = prevDbRef.current
     prevDbRef.current = next
@@ -67,8 +70,33 @@ export default function App() {
         return { remap, errors }
       })
       lastSyncRef.current = p
-    } else if (isSupabaseConfigured && session?.role === 'employee') {
-      setSyncError('員工端雲端寫入尚未接通（待員工資料端點），本次回報先存本機')
+    }
+  }
+
+  // 師傅資料端點：登入／恢復 session 後，載入自己的員工資料（日薪／加班費率）、
+  // 老闆的施工中／未開工工地、自己的出勤紀錄，取代本機資料。
+  // 注意：雲端是準的，之前在本機送出、但沒上雲端的舊出勤紀錄不會再顯示，
+  // 需要的話請用新端點重新回報一次。
+  async function loadStaffData(token: string, employeeId: string) {
+    try {
+      const data = await fetchStaffData(token)
+      setDb(cur => {
+        const next: DB = {
+          ...cur,
+          employees: [...cur.employees.filter(e => e.id !== data.employee.id), data.employee],
+          projects: data.projects,
+          attendances: [
+            ...cur.attendances.filter(a => a.employeeId !== employeeId),
+            ...data.attendance,
+          ],
+        }
+        prevDbRef.current = next
+        saveDB(next)
+        return next
+      })
+      setSyncError('')
+    } catch (e: any) {
+      setSyncError(`${e?.message || '員工雲端資料讀取失敗'}，目前顯示本機資料`)
     }
   }
 
@@ -102,7 +130,7 @@ export default function App() {
       const restored = await restoreStaffSession()
       if (restored) {
         setSession({ role: 'employee', name: restored.employeeName || '', employeeId: restored.employeeId, token: restored.token })
-        setSyncError('員工登入已恢復，但員工雲端資料讀取尚未開放（待新增員工資料端點），目前顯示本機資料')
+        await loadStaffData(restored.token, restored.employeeId)
       }
     })()
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -150,8 +178,8 @@ export default function App() {
       const st = await staffLogin(loginName, loginPw, remember)
       const s: Session = { role: 'employee', name: st.employeeName || loginName, employeeId: st.employeeId, token: st.token }
       setSession(s); if (remember) localStorage.setItem(SESSION_KEY, JSON.stringify(s))
-      // 員工資料端點尚未建立（見 002_stage3_mapping.md 缺口）：先以本機資料顯示自己的紀錄。
-      setSyncError('員工登入已接通，但員工雲端資料讀取尚未開放（待新增員工資料端點），目前顯示本機資料')
+      // 師傅資料端點：載入自己的員工資料、可施工工地、自己的出勤紀錄。
+      await loadStaffData(st.token, st.employeeId)
     } catch (e: any) {
       if (e instanceof StaffLoginNotEnabledError) setLoginMsg('員工登入尚未開放，請洽老闆')
       else setLoginMsg(e?.message || '登入失敗')
@@ -219,7 +247,7 @@ export default function App() {
   }
 
   // ---------- 師傅專用畫面（只看得到自己的出勤，不看簽名、不看營收） ----------
-  if (session.role === 'employee' && myEmp) return <EmployeeView db={db} emp={myEmp} update={update} logout={logout} />
+  if (session.role === 'employee' && myEmp) return <EmployeeView db={db} emp={myEmp} update={update} logout={logout} token={session.token || ''} syncError={syncError} />
   if (session.role === 'employee') {
     return (
       <div className="min-h-screen bg-black text-white flex flex-col items-center justify-center p-5">
@@ -236,7 +264,7 @@ export default function App() {
 }
 
 // ================= 師傅畫面 =================
-function EmployeeView({ db, emp, update, logout }: { db: DB; emp: Employee; update: (d: DB) => void; logout: () => void }) {
+function EmployeeView({ db, emp, update, logout, token, syncError }: { db: DB; emp: Employee; update: (d: DB) => void; logout: () => void; token: string; syncError: string }) {
   const today = todayTW()
   const [periodKey, setPeriodKey] = useState(periodForDate(today).key)
   const periods = useMemo(() => listPeriods(today, 3, 3), [today])
@@ -252,22 +280,37 @@ function EmployeeView({ db, emp, update, logout }: { db: DB; emp: Employee; upda
   const activeProjects = db.projects.filter(p => p.status === '施工中' || p.status === '未開工')
 
   async function submitAttendance(photo?: File) {
-    // 防重複：同一員工、同一天、同一工地、同一類型不可重複
+    // 防重複：同一員工、同一天、同一工地、同一類型不可重複（後端也會再擋一次）。
     if (myList.some(a => a.date === today && a.projectId === projectId && a.type === type)) { setMsg('今天這個工地、這個類型已經回報過了，不能重複送出'); return }
     // 跨工地：上午 A、下午 B 各 0.5 天是允許的；同一天正常工數超過 1 會在老闆端提醒
     const dayTotal = myList.filter(a => a.date === today).reduce((s, a) => s + workDays(a), 0) + workDays({ type } as Attendance)
     if (dayTotal > 1) setMsg('提醒：今天正常工數已超過 1 工，老闆端會看到異常提醒')
+    if (!token) { setMsg('登入已失效，請重新登入後再回報'); return }
     const photoDataUrl = photo ? await readFileAsDataUrl(photo) : undefined
-    const proj = db.projects.find(p => p.id === projectId)
-    const rec: Attendance = { id: uid(), employeeId: emp.id, employeeName: emp.name, date: today, projectId, projectName: proj?.name || '', type, overtimeHours: type === 'overtime' ? otHours : otHours, note, photoDataUrl, status: '待審核', createdAt: new Date().toISOString() }
-    update({ ...db, attendances: [...db.attendances, rec] })
-    setMsg('已送出，等待老闆審核'); setNote('')
+    try {
+      // 打卡寫進雲端（待審核），老闆在「出勤派工」就能看到並審核。
+      // 注意：上午／下午半天在雲端都是 0.5，讀回一律視為上午半天；
+      // 照片沒有雲端欄位，只留本機，不上雲端。
+      const rec = await submitStaffAttendance(token, {
+        projectId, workDate: today, type, overtimeHours: otHours, note,
+      })
+      const localRec: Attendance = {
+        ...rec, employeeName: emp.name,
+        projectName: rec.projectName || db.projects.find(p => p.id === projectId)?.name || '',
+        photoDataUrl,
+      }
+      update({ ...db, attendances: [...db.attendances, localRec] })
+      setMsg('已送出，等待老闆審核'); setNote('')
+    } catch (e: any) {
+      setMsg(e?.message || '打卡送出失敗，請稍後再試')
+    }
   }
 
   return (
     <div className="min-h-screen bg-black text-white">
       <header className="p-5 flex justify-between items-center"><div><h1 className="text-2xl font-black text-yellow-400">隆誠工程管理</h1><p>{emp.name} 師傅 · 今日 {today} · {period.label}（{fmtTW(period.start)}–{fmtTW(period.end)}）</p></div><button className="bg-gray-700 rounded-lg px-3 py-2" onClick={logout}>登出</button></header>
       <main className="bg-gray-100 text-black rounded-t-3xl p-5 max-w-xl mx-auto space-y-4">
+        {syncError && <section className="bg-red-100 border border-red-400 rounded-xl p-4 text-sm font-bold text-red-700">{syncError}</section>}
         <section className="bg-yellow-100 border border-yellow-400 rounded-xl p-4 text-sm">計薪期：第一期 每月 6 號–20 號、第二期 每月 21 號–隔月 5 號。今天屬於 {period.label}。</section>
         <section className="bg-white rounded-xl p-4">
           <h2 className="font-black text-xl">今日出勤回報</h2>

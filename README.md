@@ -18,7 +18,8 @@
   `employee_salary_summary`，前端不重算總數；勞務成本與實際發薪分開計算。
 - **本機模式保留**：未填 `VITE_SUPABASE_URL`／`VITE_SUPABASE_ANON_KEY` 時仍可建置、
   開啟與本機試用；設定頁誠實顯示「已連接／未設定」。
-- **已知限制**：Edge Function CORS 目前只允許舊版網域（見下）；員工端雲端資料讀取尚無端點；
+- **已知限制**：Edge Function CORS 只允許舊版與新版兩個完整網域（不設 *）；師傅打卡已可上雲端
+  （staff-auth `my_data`／`submit_attendance`，見 `supabase/functions/staff-auth/index.ts`）；
   上午／下午半天讀回時一律視為上午半天；照片不上雲端；GPS、LINE、原生 PDF／Excel 未做。
   詳見「尚未完全做到」與 `002_stage3_mapping.md` §六。
 
@@ -42,9 +43,9 @@
 2. **照片雲端儲存**：目前照片以本機上傳暫存；既有 `attendance`、`expenses` 表沒有照片欄位，正式做法是改用 Supabase Storage 儲存桶（未做）。
 3. **月薪制細算**：月薪員工的勞健保、請假扣薪等細則未內建，請依公司規定在薪資頁人工確認。
 4. **正式 PDF／Excel 報表**：報價與薪資明細可用瀏覽器列印存 PDF；出勤可匯出 CSV 在 Excel 製圖，尚未內建伺服器端 Excel 產生器。
-5. **員工登入尚未開放**：staff-auth 的 `STAFF_LOGIN_ENABLED` 目前為 false，需老闆在 Supabase Edge Function 環境變數改為 true 才開放；開放前 App 會顯示「員工登入尚未開放」。
-6. **Edge Function CORS 只允許舊版網域**：staff-auth、staff-management 目前只允許來源 `https://longcheng-app.a95889060.workers.dev`，從本機或新部署網域呼叫會回 403，需在 Supabase Dashboard 更新 Edge Function 允許來源（改後端並重新部署，本次未做）。
-7. **員工端雲端資料尚無端點**：師傅登入成功後，雲端出勤／薪資讀取與寫入尚未接通（既有 RLS 不允許師傅直接讀表，staff-auth 也無讀取動作），目前先顯示本機資料；需新增 Edge Function 動作或 RLS 政策（待確認方案）。
+5. **員工登入**：`STAFF_LOGIN_ENABLED` 已設為 true，師傅可用中文帳號＋六位數密碼登入；鎖定（錯 5 次鎖 15 分鐘）在伺服器端。
+6. **Edge Function CORS**：staff-auth、staff-management 只允許兩個完整來源 `https://longcheng-app.a95889060.workers.dev` 與 `https://longcheng-v2.pages.dev`，不設 *，其他來源回 403；單次部署預覽子網域不在清單內，一律用主網址測試。
+7. **師傅打卡上雲端**：staff-auth 新增 `my_data`（自己的員工資料＋施工中／未開工工地＋自己的出勤紀錄）與 `submit_attendance`（打卡寫入雲端，狀態待審核），皆以 Bearer staff token 經 `staff_validate_session` 驗證；老闆在「出勤派工」即可看到待審核並審核通過。部署前須先確認資料庫備份狀態。
 8. **欄位對照缺口**：上午／下午半天讀回一律視為上午半天；報價單頭與請款狀態靠 notes JSON envelope 保留；`salary_payments.payment_method` 的 `bank_transfer` 取值為假設，待驗證。詳見 `supabase/migrations/002_stage3_mapping.md` §六。
 9. **GPS 打卡未做**：出勤不記錄時間與位置（依既定規則，師傅打卡不記錄時間）。
 

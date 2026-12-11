@@ -6,10 +6,11 @@
 // - 師傅：走 staff-auth Edge Function（中文帳號、六位數密碼），
 //   鎖定（錯 5 次鎖 15 分鐘）在伺服器端 staff_credentials，
 //   本機不再做雜湊比對或鎖定。
-// 注意：兩個 Edge Function 的 CORS 目前只允許舊版網域
-// https://longcheng-app.a95889060.workers.dev；從本機或其他網域呼叫會回 403，
-// 需在 Supabase Dashboard 更新 Edge Function 的允許來源（不在本次程式範圍內，
-// 本次不部署、不改後端），見 002_stage3_mapping.md。
+// 注意：兩個 Edge Function 的 CORS 只允許舊版與新版兩個完整網域
+// （https://longcheng-app.a95889060.workers.dev 與
+// https://longcheng-v2.pages.dev，不設 *）；從本機、預覽子網域或其他網域
+// 呼叫會回 403，見 002_stage3_mapping.md 與
+// supabase/functions/staff-auth/index.ts。
 import { supabase, callEdgeFunction, getAdminAccessToken } from './supabase'
 
 export class StaffLoginNotEnabledError extends Error {}
