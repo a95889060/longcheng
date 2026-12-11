@@ -455,6 +455,18 @@ function Employees({ db, update, supabaseMode, createEmployeeWithAccount, resetS
     try { await createStaffAccount(emp, pw); alert(`${emp.name} 登入帳號已建立（帳號即姓名，密碼六位數，伺服器端雜湊儲存），師傅可用手機登入`) }
     catch (err: any) { alert(`建立失敗：${err?.message || err}`) }
   }
+  // 刪除員工：只限沒有出勤、發薪紀錄的員工（例如剛建錯的重複資料）。
+  // 有紀錄者為保留薪資歷史不能直接刪除，請改成離職或停用。
+  // 刪除會經由 update() 同步刪除 Supabase employees 列；若該員工已有
+  // staff_credentials 登入帳號，後端沒有刪除帳號的 API，登入帳號不會自動刪除，
+  // 需另外用停用處理，刪除前會先提醒。
+  function deleteEmployee(emp: Employee) {
+    const hasAttendance = db.attendances.some(a => a.employeeId === emp.id)
+    const hasPayment = db.payments.some(p => p.employeeId === emp.id)
+    if (hasAttendance || hasPayment) { alert(`「${emp.name}」已有出勤或發薪紀錄，為保留紀錄不能直接刪除，請改成離職或停用`); return }
+    if (!confirm(`確定要刪除員工「${emp.name}」？刪除後員工資料會從雲端移除，無法復原。若他已有登入帳號，登入帳號不會自動刪除，請另外停用。`)) return
+    update({ ...db, employees: db.employees.filter(x => x.id !== emp.id) })
+  }
   return (
     <div>
       <h2 className="font-black text-2xl">員工管理</h2>
@@ -466,7 +478,7 @@ function Employees({ db, update, supabaseMode, createEmployeeWithAccount, resetS
         <input className="flex-1 border rounded-lg p-3" type="number" value={wage} onChange={e => setWage(Number(e.target.value))} placeholder="日薪" /></div>
         <button className="w-full bg-yellow-400 font-bold rounded-lg py-3" onClick={add}>新增員工（預設密碼 123456）</button>
       </div>
-      <p className="text-sm text-gray-600 mt-3">師傅登入帳號由老闆在這裡建立，師傅用自己手機登入即可。已有帳號者用「重設密碼」；若師傅登入顯示帳號或密碼錯誤、且之前從未建立過登入帳號，請用該員工的「建立登入帳號」。</p>
+      <p className="text-sm text-gray-600 mt-3">師傅登入帳號由老闆在這裡建立，師傅用自己手機登入即可。已有帳號者用「重設密碼」；若師傅登入顯示帳號或密碼錯誤、且之前從未建立過登入帳號，請用該員工的「建立登入帳號」。刪除只限沒有出勤、發薪紀錄的員工（例如建錯的重複資料）；有紀錄者請改離職或停用，刪除也不會自動刪除已建立的登入帳號。</p>
       {db.employees.map(e => (
         <div key={e.id} className="bg-white rounded-xl p-4 mt-3">
           <b>{e.code} {e.name}</b> · {e.position} · {e.salaryType} {e.salaryType === '日薪' ? ntd(e.dailyWage) : ntd(e.monthlyWage)} · 加班 {ntd(e.overtimeRate)}/小時
@@ -476,6 +488,7 @@ function Employees({ db, update, supabaseMode, createEmployeeWithAccount, resetS
             <span className="text-sm self-center">日薪（改此值不影響舊紀錄金額顯示邏輯，請見備註）</span>
             <button className="border rounded-lg px-3 py-2" onClick={() => resetPw(e)}>重設密碼</button>
             <button className="border border-yellow-500 text-yellow-700 rounded-lg px-3 py-2" onClick={() => createAccount(e)}>建立登入帳號</button>
+            <button className="border border-red-500 text-red-600 rounded-lg px-3 py-2" onClick={() => deleteEmployee(e)}>刪除</button>
             <select className="border rounded-lg p-2" value={e.status} onChange={ev => update({ ...db, employees: db.employees.map(x => x.id === e.id ? { ...x, status: ev.target.value as Employee['status'] } : x) })}><option>在職</option><option>離職</option><option>停用</option></select>
           </div>
         </div>
