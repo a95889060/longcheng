@@ -549,7 +549,7 @@ Deno.serve(async (req) => {
         .maybeSingle();
 
       if (empRes.error) {
-        throw new Error("Employee query failed");
+        throw new Error("讀取員工資料失敗：" + (empRes.error.message || "未知錯誤"));
       }
       if (!empRes.data) {
         return reply({
@@ -577,7 +577,7 @@ Deno.serve(async (req) => {
           .order("created_at", { ascending: true });
 
         if (projRes.error) {
-          throw new Error("Project query failed");
+          throw new Error("讀取工地失敗：" + (projRes.error.message || "未知錯誤"));
         }
 
         // 該老闆全部工地（只取 id＋名稱，供出勤紀錄的工地名稱對照，
@@ -588,7 +588,7 @@ Deno.serve(async (req) => {
           .eq("owner_id", ownerId);
 
         if (allProjRes.error) {
-          throw new Error("Project query failed");
+          throw new Error("讀取工地失敗：" + (allProjRes.error.message || "未知錯誤"));
         }
         const projName = new Map<string, string>(
           (allProjRes.data || []).map((p: any) => [String(p.id), String(p.name || "")]),
@@ -607,7 +607,7 @@ Deno.serve(async (req) => {
           .limit(120);
 
         if (attRes.error) {
-          throw new Error("Attendance query failed");
+          throw new Error("讀取出勤紀錄失敗：" + (attRes.error.message || "未知錯誤"));
         }
 
         return reply({
@@ -675,7 +675,7 @@ Deno.serve(async (req) => {
         .maybeSingle();
 
       if (projRes.error) {
-        throw new Error("Project query failed");
+        throw new Error("讀取工地失敗：" + (projRes.error.message || "未知錯誤"));
       }
       if (!projRes.data) {
         return reply({
@@ -704,7 +704,7 @@ Deno.serve(async (req) => {
         .in("approval_status", ["pending", "approved"]);
 
       if (dupRes.error) {
-        throw new Error("Attendance query failed");
+        throw new Error("檢查重複打卡失敗：" + (dupRes.error.message || "未知錯誤"));
       }
       if ((dupRes.data || []).some((r: any) => Number(r.work_days) === workDays)) {
         return reply({
@@ -744,7 +744,7 @@ Deno.serve(async (req) => {
         .single();
 
       if (insertRes.error) {
-        throw new Error("Attendance insert failed");
+        throw new Error("寫入出勤失敗：" + (insertRes.error.message || "未知錯誤"));
       }
 
       return reply({
@@ -832,10 +832,13 @@ return reply({
 }, 400, origin);
 
 
-  } catch {
+  } catch (e) {
+    // 除錯用：把實際錯誤原因印到 Edge Function 日誌並回傳，
+    // 前端會顯示出來，方便對照定位是哪一步失敗。
+    console.error("staff-auth error:", e instanceof Error ? e.message : e);
     return reply({
       success: false,
-      message: "系統暫時無法處理",
+      message: e instanceof Error ? e.message : "系統暫時無法處理",
     }, 500, origin);
   }
 });
